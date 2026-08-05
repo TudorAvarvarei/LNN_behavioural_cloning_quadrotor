@@ -15,7 +15,7 @@ import torch
 import os
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
-from utils.normalization_limits import GLOBAL_MAX, GLOBAL_MIN
+from utils.normalization_limits import get_normalization_limits
 
 
 def expand_feature_labels(labels):
@@ -52,6 +52,8 @@ class DatasetController(Dataset):
             input_array = input.transpose(0, 2, 1)
         elif input.ndim == 4:
             input_array = input.transpose(0, 2, 3, 1)
+        elif input.ndim == 2:
+            input_array = input  # Keep as is for 2D input (batch_size, features)
         else:
             raise ValueError(f"Unsupported input dimensions: {input.shape}")
 
@@ -59,6 +61,8 @@ class DatasetController(Dataset):
             output_array = output.transpose(0, 2, 1)
         elif output.ndim == 4:
             output_array = output.transpose(0, 2, 3, 1)
+        elif output.ndim == 2:
+            output_array = output  # Keep as is for 2D output (batch_size, features)
         else:
             raise ValueError(f"Unsupported output dimensions: {output.shape}")
 
@@ -76,30 +80,35 @@ class DatasetController(Dataset):
         return self.input[idx], self.output[idx]
 
 
-def get_norm_vectors(labels):
+def get_norm_vectors(labels, bebop_model=None, dataset_path=None):
     """
     Build normalization vectors (min and max) for each feature in `labels`.
 
     Args:
         labels (list[str]): List of feature names to normalize.
+        bebop_model (str): Selected Bebop model profile ('bebop1' or 'bebop2').
+        dataset_path (str): Optional dataset path used when Bebop2 limits should be computed from data.
     Returns:
         global_min (np.ndarray): Min values reshaped for broadcasting.
         global_max (np.ndarray): Max values reshaped for broadcasting.
     """
+    limits = get_normalization_limits(model_name=bebop_model, dataset_path=dataset_path, input_labels=labels)
+    global_min_dict = limits['GLOBAL_MIN']
+    global_max_dict = limits['GLOBAL_MAX']
+
     global_min = []
     global_max = []
 
     # Collect limits for all known keys
     for key in labels:
-        if key in GLOBAL_MIN:
-            global_min.append(GLOBAL_MIN[key])
-            global_max.append(GLOBAL_MAX[key])
+        if key in global_min_dict:
+            global_min.append(global_min_dict[key])
+            global_max.append(global_max_dict[key])
 
     # Extend omega entries if present (4 motors)
     if 'omega' in labels or 'omega1' in labels:
-        # Use dedicated min/max for angular velocity
-        global_min.extend([GLOBAL_MIN['omega_min']] * 4)
-        global_max.extend([GLOBAL_MAX['omega_max']] * 4)
+        global_min.extend([global_min_dict['omega_min']] * 4)
+        global_max.extend([global_max_dict['omega_max']] * 4)
 
     # Ensure time limits are bounded between 0 and 1 if necessary
     if ('t' in labels) or ('dt' in labels):
@@ -120,7 +129,8 @@ def get_data(input_labels,
              desired_trajectories=None,
              normalized=True,
              with_noise=False,
-             with_bias=False):
+             with_bias=False,
+             bebop_model=None):
     """
     Load and preprocess specified trajectories from a .npz dataset file.
 
@@ -216,10 +226,10 @@ def get_data(input_labels,
 
     # Stack all features into arrays: (samples, features, timesteps)
     reduced_array_input = np.stack(list(dataset_input.values()), axis=1)
-    del dataset_input
+    # del dataset_input
 
     reduced_array_output = np.stack(list(dataset_output.values()), axis=1)
-    del dataset_output
+    # del dataset_output
 
     # Select subset of trajectories for training/analysis
     reduced_array_input = reduced_array_input[starting_trajectory:(starting_trajectory + desired_trajectories)]
@@ -232,30 +242,41 @@ def get_data(input_labels,
 
     # Normalize features to [0,1] range if requested
     if normalized:
-        global_min, global_max = get_norm_vectors(input_labels)
+        global_min, global_max = get_norm_vectors(input_labels, bebop_model=bebop_model, dataset_path=dataset_path)
         reduced_array_input = (reduced_array_input - global_min) / (global_max - global_min + 1e-10)
 
     if with_noise:
         # Add Gaussian noise to input features (except angular velocities)
-        noisy_keys = ['dx', 'dy', 'dz', 'phi', 'theta', 'psi', 'vx', 'vy', 'vz', 'p', 'q', 'r']
-        noise_std = 0.001  # Standard deviation of the noise
-        noise = np.random.normal(0, noise_std, reduced_array_input.shape)
+        # noisy_keys = ['dx', 'dy', 'dz', 'phi', 'theta', 'psi', 'vx', 'vy', 'vz', 'p', 'q', 'r']
+        # noisy_keys = ['p', 'q', 'r']
+        # noise_std = 0.001  # Standard deviation of the noise
+        # noise = np.random.normal(0, noise_std, reduced_array_input.shape)
+        # noise_std = {
+        #     "p": 0.0084,
+        #     "q": 0.0032,
+        #     "r": 0.01,
+        # }
         for i, key in enumerate(dataset_input.keys()):
-            if key in noisy_keys:
-                dist_type = np.random.choice(["normal", "laplace", "uniform", "poisson"])
-                scale = np.random.uniform(0.0005, 0.003)
+            # if key in noise_std:
+            dist_type = np.random.choice(["normal", "laplace", "uniform", "poisson"])
+            scale = np.random.uniform(0.0005, 0.003)
 
-                if dist_type == "normal":
-                    noise = np.random.normal(0, scale, reduced_array_input[:, i:(i+1), :].shape)
-                elif dist_type == "laplace":
-                    noise = np.random.laplace(0, scale, reduced_array_input[:, i:(i+1), :].shape)
-                elif dist_type == "poisson":
-                    noise = np.random.poisson(scale, reduced_array_input[:, i:(i+1), :].shape)
-                else:  # uniform
-                    noise = np.random.uniform(-scale, scale, reduced_array_input[:, i:(i+1), :].shape)
+            if dist_type == "normal":
+                noise = np.random.normal(0, scale, reduced_array_input[:, i:(i+1), :].shape)
+            elif dist_type == "laplace":
+                noise = np.random.laplace(0, scale, reduced_array_input[:, i:(i+1), :].shape)
+            elif dist_type == "poisson":
+                noise = np.random.poisson(scale, reduced_array_input[:, i:(i+1), :].shape)
+            else:  # uniform
+                noise = np.random.uniform(-scale, scale, reduced_array_input[:, i:(i+1), :].shape)
+            # noise = np.random.normal(
+            #     loc=0.0,
+            #     scale=noise_std[key],
+            #     size=reduced_array_input[:, i:i+1, :].shape,
+            # )
 
-                reduced_array_input[:, i:(i+1), :] += noise
-        reduced_array_input += noise
+            reduced_array_input[:, i:(i+1), :] += noise
+        # reduced_array_input += noise
 
     if with_bias:
         # Add constant bias to input features (except angular velocities)
