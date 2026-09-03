@@ -14,8 +14,11 @@ This is the main training entrypoint for the refactored pipeline. The script:
 from __future__ import annotations
 
 import argparse
+import json
 import random
 import re
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -144,6 +147,7 @@ def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
         with_noise=dataset_cfg.get("with_noise", False),
         with_bias=dataset_cfg.get("with_bias", False),
         bebop_model=dataset_cfg.get("bebop_model", "bebop2"),
+        normalization_dataset_path=dataset_cfg["train_path"],
     )
     val_input, val_output = get_data(
         input_labels=dataset_cfg["input_labels"],
@@ -151,6 +155,7 @@ def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
         path=dataset_cfg["val_path"],
         normalized=dataset_cfg.get("normalized", True),
         bebop_model=dataset_cfg.get("bebop_model", "bebop2"),
+        normalization_dataset_path=dataset_cfg["train_path"],
     )
 
     if config.get("sequencing", {}).get("value", False):
@@ -175,6 +180,19 @@ def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
         train_output = train_output[:, :, delay:]
         val_output = val_output[:, :, delay:]
 
+    if train_input.shape[0] != train_output.shape[0] or train_input.shape[2] != train_output.shape[2]:
+        raise ValueError(f"Training alignment mismatch: input {train_input.shape}, target {train_output.shape}")
+    if val_input.shape[0] != val_output.shape[0] or val_input.shape[2] != val_output.shape[2]:
+        raise ValueError(f"Validation alignment mismatch: input {val_input.shape}, target {val_output.shape}")
+
+    for name, array in (("train_input", train_input), ("train_target", train_output),
+                        ("val_input", val_input), ("val_target", val_output)):
+        if not np.isfinite(array).all():
+            raise ValueError(f"{name} contains NaN or infinite values.")
+    for name, target in (("train_target", train_output), ("val_target", val_output)):
+        if target.min() < -1e-6 or target.max() > 1.0 + 1e-6:
+            raise ValueError(f"{name} motor commands are outside [0, 1].")
+
     if config.get("model", {}).get("type", "mlp") == "mlp":
         # (N, C, T) -> (N, T, C) -> (N*T, C)
         train_input = (train_input.transpose(0, 2, 1).reshape(-1, train_input.shape[1]))
@@ -186,6 +204,68 @@ def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
         val_output = (val_output.transpose(0, 2, 1).reshape(-1, val_output.shape[1]))
 
     return train_input, train_output, val_input, val_output
+
+
+def _resolve_dataset_path(path: str, project_root: Path) -> Path:
+    candidate = Path(path)
+    return candidate.resolve() if candidate.is_absolute() else (project_root / candidate).resolve()
+
+
+def _dataset_metadata(path: Path) -> dict:
+    if not path.exists():
+        raise FileNotFoundError(f"Dataset not found: {path}")
+    keys = ("dynamics_model", "tau", "rotor_yaw_sign", "omega_min", "omega_max")
+    with np.load(path) as dataset:
+        metadata = {}
+        for key in keys:
+            if key in dataset:
+                value = np.asarray(dataset[key]).item()
+                metadata[key] = value.decode() if isinstance(value, bytes) else value
+        metadata["trajectories"] = int(dataset["dx"].shape[0])
+        metadata["timesteps"] = int(dataset["dx"].shape[1])
+    return metadata
+
+
+def _validate_config(config: dict, project_root: Path) -> dict:
+    dataset_cfg = config["dataset"]
+    uses_dt = "dt" in dataset_cfg["input_labels"]
+    if bool(dataset_cfg.get("dt_input", uses_dt)) != uses_dt:
+        raise ValueError("dataset.dt_input must agree with whether `dt` is in dataset.input_labels.")
+    metadata = {}
+    for split in ("train", "val", "test"):
+        key = f"{split}_path"
+        if key in dataset_cfg:
+            path = _resolve_dataset_path(dataset_cfg[key], project_root)
+            metadata[split] = {"path": str(path), **_dataset_metadata(path)}
+
+    train_meta = metadata["train"]
+    for split, split_meta in metadata.items():
+        for key in ("dynamics_model", "tau", "rotor_yaw_sign"):
+            if split_meta.get(key) != train_meta.get(key):
+                raise ValueError(f"Dataset metadata differs between train and {split}: {key}")
+    expected_tau = dataset_cfg.get("expected_tau")
+    if expected_tau is not None and not np.isclose(float(train_meta.get("tau")), float(expected_tau)):
+        raise ValueError(f"Dataset tau={train_meta.get('tau')} but expected_tau={expected_tau}.")
+    expected_sign = dataset_cfg.get("expected_rotor_yaw_sign")
+    if expected_sign is not None and train_meta.get("rotor_yaw_sign") != expected_sign:
+        raise ValueError(
+            f"Dataset rotor_yaw_sign={train_meta.get('rotor_yaw_sign')} but expected {expected_sign}."
+        )
+    config["dataset_metadata"] = metadata
+    return config
+
+
+def _git_commit(project_root: Path) -> str:
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=project_root, text=True, capture_output=True, check=False
+    )
+    return result.stdout.strip() or "unknown"
+
+
+def _append_experiment_log(project_root: Path, record: dict) -> None:
+    log_dir = ensure_dir(project_root / "experiments")
+    with (log_dir / "training_runs.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def _build_dataloaders(config: dict) -> tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader, int, int]:
@@ -212,8 +292,30 @@ def _build_dataloaders(config: dict) -> tuple[torch.utils.data.DataLoader, torch
     return train_loader, val_loader, input_dim, output_dim
 
 
-def train_controller(config_path: Path, project_root: Path) -> Path:
+def train_controller(
+    config_path: Path,
+    project_root: Path,
+    overrides: dict | None = None,
+) -> Path:
     config = load_yaml(config_path)
+    overrides = overrides or {}
+    if overrides.get("model"):
+        config["model"]["type"] = overrides["model"]
+        if overrides["model"] == "mlp":
+            config["conv_block"]["value"] = False
+            config["mlp_block"]["value"] = False
+            config["sequencing"]["value"] = False
+            config["model"]["activation"] = "relu"
+    if overrides.get("dt_input") is not None:
+        labels = config["dataset"]["input_labels"]
+        labels = [label for label in labels if label != "dt"]
+        if overrides["dt_input"]:
+            labels.append("dt")
+        config["dataset"]["input_labels"] = labels
+        config["dataset"]["dt_input"] = overrides["dt_input"]
+    if overrides.get("experiment_id"):
+        config["experiment_id"] = overrides["experiment_id"]
+    config = _validate_config(config, project_root)
     config = _prepare_training_ablation(config)
     _set_seed(int(config.get("training", {}).get("seed", 42)))
 
@@ -234,7 +336,11 @@ def train_controller(config_path: Path, project_root: Path) -> Path:
     model = Lightning_Model(network, config).to(device)
 
     checkpoint_dir = ensure_dir(project_root / "checkpoints")
-    checkpoint_name = config.get("checkpoint_name") or _default_checkpoint_name(config)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    experiment_id = config.get("experiment_id") or f"{_default_checkpoint_name(config)}_{timestamp}"
+    config["experiment_id"] = _sanitize_name_part(experiment_id)
+    config["git_commit"] = _git_commit(project_root)
+    checkpoint_name = config["experiment_id"]
     checkpoint_callback = ModelCheckpoint(
         monitor="val_loss",
         dirpath=str(checkpoint_dir),
@@ -267,6 +373,27 @@ def train_controller(config_path: Path, project_root: Path) -> Path:
     # Export the resolved config next to the checkpoint stem so evaluation only
     # needs a single model name.
     save_yaml(configs_dir / f"{best_ckpt.stem}.yaml", config)
+    _append_experiment_log(project_root, {
+        "experiment_id": config["experiment_id"],
+        "git_commit": config["git_commit"],
+        "date": datetime.now(timezone.utc).isoformat(),
+        "seed": config["training"].get("seed"),
+        "task": "BC",
+        "training_method": "behavioural_cloning",
+        "architecture": config["model"].get("type"),
+        "architecture_config": config["model"],
+        "optimizer": "Adam",
+        "learning_rate": config["training"].get("lr"),
+        "dataset": config["dataset_metadata"],
+        "train_tau": config["dataset_metadata"]["train"].get("tau"),
+        "dt_input": config["dataset"].get("dt_input"),
+        "with_delay": config["dataset"].get("with_delay", False),
+        "delay_steps": config["dataset"].get("delay_steps", 0),
+        "frontend": "conv" if config.get("conv_block", {}).get("value") else "none",
+        "observation_configuration": config["dataset"].get("input_labels"),
+        "training_steps_or_epochs": config["training"].get("max_epochs"),
+        "checkpoint": str(best_ckpt.resolve()),
+    })
     print(f"Best checkpoint saved at: {best_ckpt}")
     print(f"Configuration saved to: {configs_dir / f'{best_ckpt.stem}.yaml'}")
     return best_ckpt
@@ -277,12 +404,34 @@ def parse_args(cli_args: Iterable[str] | None = None) -> argparse.Namespace:
     default_root = Path(__file__).resolve().parent
     parser.add_argument("--config", type=Path, default=default_root / "train_config.yaml")
     parser.add_argument("--project-root", type=Path, default=default_root)
+    parser.add_argument("--validate-only", action="store_true", help="Validate config and dataset metadata only.")
+    parser.add_argument("--model", choices=["mlp", "gru", "cfc", "ltc"], help="Override model.type.")
+    parser.add_argument("--dt-input", choices=["yes", "no"], help="Include dt as CfC/LTC timespan input.")
+    parser.add_argument("--experiment-id", help="Unique run identifier (a UTC suffix is used by default).")
     return parser.parse_args(cli_args)
 
 
 def main(cli_args: Iterable[str] | None = None) -> Path:
     args = parse_args(cli_args)
-    return train_controller(args.config, args.project_root)
+    overrides = {
+        "model": args.model,
+        "dt_input": None if args.dt_input is None else args.dt_input == "yes",
+        "experiment_id": args.experiment_id,
+    }
+    if args.validate_only:
+        # Validation shares the same override path as training but stops before
+        # allocating the full trajectory arrays.
+        config = load_yaml(args.config)
+        if overrides["dt_input"] is not None:
+            labels = [label for label in config["dataset"]["input_labels"] if label != "dt"]
+            if overrides["dt_input"]:
+                labels.append("dt")
+            config["dataset"]["input_labels"] = labels
+            config["dataset"]["dt_input"] = overrides["dt_input"]
+        config = _validate_config(config, args.project_root.resolve())
+        print(json.dumps(config["dataset_metadata"], indent=2, sort_keys=True))
+        return args.config
+    return train_controller(args.config, args.project_root.resolve(), overrides=overrides)
 
 
 if __name__ == "__main__":

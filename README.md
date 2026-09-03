@@ -1,4 +1,4 @@
-# LNN_SL_quadrotor_training
+# Bebop 1 and 2 behavioural-cloning training
 
 This folder contains the supervised-learning pipeline for the quadrotor controller experiments. It is organized so the same saved configuration can be reused across:
 

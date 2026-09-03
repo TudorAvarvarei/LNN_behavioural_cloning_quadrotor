@@ -10,12 +10,20 @@ dataset:  # Dataset labels and preprocessing flags
   output_labels: [u]
   train_path: ../Simulation/datasets/hover_dataset_train_bebop2_corrected_sign.npz
   val_path: ../Simulation/datasets/hover_dataset_val_bebop2_corrected_sign.npz
+  test_path: ../Simulation/datasets/hover_dataset_test_bebop2_corrected_sign.npz
   bebop_model: 'bebop2'  # Select 'bebop1' for the original limits or 'bebop2' to derive limits from the chosen dataset
+  # Min/max bounds are derived from train_path and reused for validation/test/simulation.
+  # Set normalization_dataset_path only if the reference normalization dataset differs.
+  # Embedded dataset metadata is checked before allocating the full arrays.
+  # The currently available corrected-sign files declare tau=0.04.
+  expected_tau: 0.04
+  expected_rotor_yaw_sign: 1.0
   normalized: true
   with_noise: false
   with_bias: false
   with_delay: true
   delay_steps: 1
+  dt_input: true
 
 train_ablation:  # Training-time feature removal; persisted into saved configs/checkpoint names
   enabled: false
@@ -41,7 +49,7 @@ dataloader:  # Shared loader settings for train/validation
   drop_last: true
 
 model:  # Core controller definition
-  type: ltc          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
+  type: cfc          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
   no_neurons_layer: 64
   ode_unfolds: 6
   cfc_mode: default  # default | pure | no_gate

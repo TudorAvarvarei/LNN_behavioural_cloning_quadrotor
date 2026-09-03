@@ -66,6 +66,11 @@ def simulate_race(config_sim: dict, config_model: dict, project_root: Path):
     max_total_steps = int(round(sim_cfg["time_simulation"] / dt))
     use_sequencing = bool(config_model.get("sequencing", {}).get("value", False))
     seq_len = int(config_model.get("sequencing", {}).get("seq_len", 1))
+    norm_path = config_model["dataset"].get(
+        "normalization_dataset_path", config_model["dataset"].get("train_path")
+    )
+    if norm_path is not None:
+        norm_path = str((project_root / norm_path).resolve()) if not Path(norm_path).is_absolute() else norm_path
     race_map = _default_race_map()
 
     current_world = np.zeros(19, dtype=np.float64)
@@ -100,6 +105,7 @@ def simulate_race(config_sim: dict, config_model: dict, project_root: Path):
             seq_len=seq_len,
             integration_method=sim_cfg.get("integration_method", "explicit"),
             implicit_iters=int(sim_cfg.get("implicit_iterations", 5)),
+            normalization_dataset_path=norm_path,
             stop_fn=lambda state, step: np.linalg.norm(state[0:3]) < sim_cfg["dist_error"],
         )
 

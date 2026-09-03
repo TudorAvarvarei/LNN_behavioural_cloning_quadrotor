@@ -45,6 +45,11 @@ def simulate_random_starts(config_sim: dict, config_model: dict, project_root: P
     base_labels = input_labels_without_time(config_model["dataset"]["input_labels"])
     use_sequencing = bool(config_model.get("sequencing", {}).get("value", False))
     seq_len = int(config_model.get("sequencing", {}).get("seq_len", 1))
+    norm_path = config_model["dataset"].get(
+        "normalization_dataset_path", config_model["dataset"].get("train_path")
+    )
+    if norm_path is not None:
+        norm_path = str((project_root / norm_path).resolve()) if not Path(norm_path).is_absolute() else norm_path
 
     # Sampling happens in body-frame state coordinates so each rollout begins
     # from a physically plausible state vector for the dynamics model.
@@ -67,6 +72,7 @@ def simulate_random_starts(config_sim: dict, config_model: dict, project_root: P
             seq_len=seq_len,
             integration_method=sim_cfg.get("integration_method", "explicit"),
             implicit_iters=int(sim_cfg.get("implicit_iterations", 5)),
+            normalization_dataset_path=norm_path,
             stop_fn=lambda state, step: _reached_target(
                 state,
                 sim_cfg["dist_error"],
