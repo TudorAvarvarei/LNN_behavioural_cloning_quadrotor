@@ -22,7 +22,10 @@ Key Functionality:
 
 import torch
 import torch.nn as nn
-import lightning as L  # PyTorch Lightning core API
+try:
+    import lightning as L  # PyTorch Lightning core API
+except ImportError:  # Compatibility with environments installing the legacy package name.
+    import pytorch_lightning as L
 import numpy as np
 import time
 import utils.normalization_limits as norm  # physical constants
@@ -205,4 +208,4 @@ class Lightning_Model(L.LightningModule):
         """
         if not loss.requires_grad:
             loss.requires_grad=True
-        loss.backward(retain_graph=True)
+        loss.backward()

@@ -3,3 +3,6 @@ __pycache__/
 checkpoints/
 configs/
 lightning_logs/
+experiments/
+results/
+tests/

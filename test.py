@@ -16,7 +16,10 @@ import time
 from pathlib import Path
 from typing import Iterable
 
-import lightning as L
+try:
+    import lightning as L
+except ImportError:
+    import pytorch_lightning as L
 import matplotlib.pyplot as plt
 import numpy as np
 import torch

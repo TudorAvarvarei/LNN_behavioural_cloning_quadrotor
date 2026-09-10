@@ -16,6 +16,8 @@ Key Functionality:
     - Provides flexible sequence-to-sequence output for time-series tasks.
 """
 
+from __future__ import annotations
+
 import torch
 import torch.nn as nn
 import numpy as np

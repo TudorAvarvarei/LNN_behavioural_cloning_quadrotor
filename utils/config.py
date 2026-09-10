@@ -48,7 +48,10 @@ def resolve_checkpoint(model_name: str, project_root: Path) -> Path:
 
     variants = [candidate]
     if candidate.suffix != ".ckpt":
-        variants.append(candidate.with_suffix(".ckpt"))
+        # Experiment stems commonly end in decimal validation losses (for
+        # example ``...val_loss=0.00123``); appending preserves that stem,
+        # whereas Path.with_suffix() would discard the decimal portion.
+        variants.extend([Path(str(candidate) + ".ckpt"), candidate.with_suffix(".ckpt")])
 
     checkpoint_dir = project_root / "checkpoints"
     for variant in variants:
@@ -67,7 +70,7 @@ def resolve_saved_config(model_name: str, config_dir: Path) -> Path:
 
     variants = [candidate]
     if candidate.suffix != ".yaml":
-        variants.append(candidate.with_suffix(".yaml"))
+        variants.extend([Path(str(candidate) + ".yaml"), candidate.with_suffix(".yaml")])
 
     for variant in variants:
         direct = config_dir / variant.name

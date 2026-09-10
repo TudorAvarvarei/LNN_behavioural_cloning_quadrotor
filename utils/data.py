@@ -234,10 +234,10 @@ def get_data(input_labels,
 
     # Stack all features into arrays: (samples, features, timesteps)
     reduced_array_input = np.stack(list(dataset_input.values()), axis=1)
-    # del dataset_input
+    del dataset_input
 
     reduced_array_output = np.stack(list(dataset_output.values()), axis=1)
-    # del dataset_output
+    del dataset_output
 
     # Select subset of trajectories for training/analysis
     reduced_array_input = reduced_array_input[starting_trajectory:(starting_trajectory + desired_trajectories)]

@@ -18,14 +18,21 @@ import json
 import random
 import re
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-import lightning as L
+try:
+    import lightning as L
+except ImportError:
+    import pytorch_lightning as L
 import numpy as np
 import torch
-from lightning.pytorch.callbacks import ModelCheckpoint
+try:
+    from lightning.pytorch.callbacks import ModelCheckpoint
+except ImportError:
+    from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.loggers import WandbLogger
 
 from utils.ablation import DEFAULT_FEATURE_GROUPS, drop_features_from_labels, resolve_ablation_features
@@ -33,6 +40,7 @@ from utils.config import ensure_dir, load_yaml, save_yaml
 from utils.data import DatasetController, get_data, transform_to_sequence
 from utils.lightning import Lightning_Model
 from utils.model_builder import build_controller_network, resolve_scale_factor
+from analysis.sample_efficiency import select_complete_trajectories, subset_metadata
 
 
 def _set_seed(seed: int) -> None:
@@ -137,6 +145,9 @@ def _prepare_training_ablation(config: dict) -> dict:
 
 def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     dataset_cfg = config["dataset"]
+    normalization_dataset_path = dataset_cfg.get(
+        "normalization_dataset_path", dataset_cfg["train_path"]
+    )
     # Training and validation use the same preprocessing path so saved configs
     # remain directly reusable at test and simulator time.
     train_input, train_output = get_data(
@@ -147,7 +158,7 @@ def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
         with_noise=dataset_cfg.get("with_noise", False),
         with_bias=dataset_cfg.get("with_bias", False),
         bebop_model=dataset_cfg.get("bebop_model", "bebop2"),
-        normalization_dataset_path=dataset_cfg["train_path"],
+        normalization_dataset_path=normalization_dataset_path,
     )
     val_input, val_output = get_data(
         input_labels=dataset_cfg["input_labels"],
@@ -155,8 +166,26 @@ def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
         path=dataset_cfg["val_path"],
         normalized=dataset_cfg.get("normalized", True),
         bebop_model=dataset_cfg.get("bebop_model", "bebop2"),
-        normalization_dataset_path=dataset_cfg["train_path"],
+        normalization_dataset_path=normalization_dataset_path,
     )
+
+    # Sample-efficiency experiments select whole trajectories before any
+    # sequence-window expansion.  The feature is disabled by default and the
+    # 100% path returns the original arrays unchanged.
+    sample_cfg = config.setdefault("sample_efficiency", {})
+    sample_enabled = bool(sample_cfg.get("enabled", False))
+    fraction = float(sample_cfg.get("fraction", 1.0)) if sample_enabled else 1.0
+    subset_seed = int(sample_cfg.get("seed", config.get("training", {}).get("seed", 42)))
+    total_trajectories = int(train_input.shape[0])
+    timesteps = int(train_input.shape[2])
+    train_input, train_output, subset_indices = select_complete_trajectories(
+        train_input, train_output, fraction=fraction, seed=subset_seed
+    )
+    sample_cfg.update(subset_metadata(
+        subset_indices, timesteps=timesteps, requested_fraction=fraction,
+        total=total_trajectories, seed=subset_seed,
+    ))
+    sample_cfg["enabled"] = sample_enabled
 
     if config.get("sequencing", {}).get("value", False):
         seq_len = int(config["sequencing"]["seq_len"])
@@ -238,6 +267,15 @@ def _validate_config(config: dict, project_root: Path) -> dict:
             path = _resolve_dataset_path(dataset_cfg[key], project_root)
             metadata[split] = {"path": str(path), **_dataset_metadata(path)}
 
+    normalization_path = _resolve_dataset_path(
+        dataset_cfg.get("normalization_dataset_path", dataset_cfg["train_path"]),
+        project_root,
+    )
+    metadata["normalization"] = {
+        "path": str(normalization_path),
+        **_dataset_metadata(normalization_path),
+    }
+
     train_meta = metadata["train"]
     for split, split_meta in metadata.items():
         for key in ("dynamics_model", "tau", "rotor_yaw_sign"):
@@ -306,6 +344,9 @@ def train_controller(
             config["mlp_block"]["value"] = False
             config["sequencing"]["value"] = False
             config["model"]["activation"] = "relu"
+            config["dataset"]["dt_input"] = False
+            config["dataset"]["input_labels"] = [label for label in config["dataset"]["input_labels"] if label != "dt"]
+            config["dataloader"]["batch_size"] = 256
     if overrides.get("dt_input") is not None:
         labels = config["dataset"]["input_labels"]
         labels = [label for label in labels if label != "dt"]
@@ -315,6 +356,11 @@ def train_controller(
         config["dataset"]["dt_input"] = overrides["dt_input"]
     if overrides.get("experiment_id"):
         config["experiment_id"] = overrides["experiment_id"]
+    if overrides.get("dataset_fraction") is not None:
+        config.setdefault("sample_efficiency", {})["enabled"] = True
+        config["sample_efficiency"]["fraction"] = float(overrides["dataset_fraction"])
+    if overrides.get("subset_seed") is not None:
+        config.setdefault("sample_efficiency", {})["seed"] = int(overrides["subset_seed"])
     config = _validate_config(config, project_root)
     config = _prepare_training_ablation(config)
     _set_seed(int(config.get("training", {}).get("seed", 42)))
@@ -361,14 +407,29 @@ def train_controller(
         max_epochs=int(config["training"]["max_epochs"]),
         callbacks=[checkpoint_callback],
         logger=logger,
+        accelerator="gpu" if torch.cuda.is_available() else "cpu",
         devices=1,
     )
+    training_started = time.perf_counter()
     trainer.fit(model, train_loader, val_loader)
+    training_wall_seconds = time.perf_counter() - training_started
 
     best_ckpt = Path(checkpoint_callback.best_model_path)
     if not best_ckpt.exists():
         raise RuntimeError("Training finished without producing a checkpoint.")
 
+    best_epoch_match = re.search(r"epoch=(\d+)", best_ckpt.name)
+    config["training_metadata"] = {
+        "wall_seconds": float(training_wall_seconds),
+        "best_epoch": int(best_epoch_match.group(1)) if best_epoch_match else None,
+        "best_validation_loss": (
+            float(checkpoint_callback.best_model_score.detach().cpu())
+            if checkpoint_callback.best_model_score is not None else None
+        ),
+        "initialization_source": config.get("transfer", {}).get("initialization_source", "scratch"),
+        "fine_tuning_epochs": config.get("transfer", {}).get("fine_tuning_epochs"),
+        "sample_efficiency": config.get("sample_efficiency", {}),
+    }
     configs_dir = ensure_dir(project_root / "configs")
     # Export the resolved config next to the checkpoint stem so evaluation only
     # needs a single model name.
@@ -392,6 +453,11 @@ def train_controller(
         "frontend": "conv" if config.get("conv_block", {}).get("value") else "none",
         "observation_configuration": config["dataset"].get("input_labels"),
         "training_steps_or_epochs": config["training"].get("max_epochs"),
+        "training_wall_seconds": training_wall_seconds,
+        "best_epoch": config["training_metadata"]["best_epoch"],
+        "best_validation_loss": config["training_metadata"]["best_validation_loss"],
+        "initialization_source": config["training_metadata"]["initialization_source"],
+        "sample_efficiency": config.get("sample_efficiency", {}),
         "checkpoint": str(best_ckpt.resolve()),
     })
     print(f"Best checkpoint saved at: {best_ckpt}")
@@ -405,8 +471,10 @@ def parse_args(cli_args: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, default=default_root / "train_config.yaml")
     parser.add_argument("--project-root", type=Path, default=default_root)
     parser.add_argument("--validate-only", action="store_true", help="Validate config and dataset metadata only.")
-    parser.add_argument("--model", choices=["mlp", "gru", "cfc", "ltc"], help="Override model.type.")
+    parser.add_argument("--model", choices=["mlp", "simplernn", "gru", "lstm", "ctrnn", "cfc", "ltc", "ncp"], help="Override model.type.")
     parser.add_argument("--dt-input", choices=["yes", "no"], help="Include dt as CfC/LTC timespan input.")
+    parser.add_argument("--dataset-fraction", type=float, help="Select a deterministic fraction of complete training trajectories.")
+    parser.add_argument("--subset-seed", type=int, help="Seed for complete-trajectory sample-efficiency selection.")
     parser.add_argument("--experiment-id", help="Unique run identifier (a UTC suffix is used by default).")
     return parser.parse_args(cli_args)
 
@@ -417,6 +485,8 @@ def main(cli_args: Iterable[str] | None = None) -> Path:
         "model": args.model,
         "dt_input": None if args.dt_input is None else args.dt_input == "yes",
         "experiment_id": args.experiment_id,
+        "dataset_fraction": args.dataset_fraction,
+        "subset_seed": args.subset_seed,
     }
     if args.validate_only:
         # Validation shares the same override path as training but stops before

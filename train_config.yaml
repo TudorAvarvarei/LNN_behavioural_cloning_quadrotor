@@ -5,23 +5,29 @@ training:  # Lightning training hyperparameters
   seed: 42
   wandb_project: Autonomous-Quadrotor-Training
 
+# Disabled by default. CLI example: --dataset-fraction 0.25 --subset-seed 42.
+# Selection is by complete trajectories before sequence-window construction.
+sample_efficiency:
+  enabled: false
+  fraction: 1.0
+  seed: 42
+
 dataset:  # Dataset labels and preprocessing flags
   input_labels: [dx, dy, dz, vx, vy, vz, phi, theta, psi, p, q, r, Mx_ext, My_ext, Mz_ext, omega, dt]
   output_labels: [u]
-  train_path: ../Simulation/datasets/hover_dataset_train_bebop2_corrected_sign.npz
-  val_path: ../Simulation/datasets/hover_dataset_val_bebop2_corrected_sign.npz
-  test_path: ../Simulation/datasets/hover_dataset_test_bebop2_corrected_sign.npz
+  train_path: ../Simulation/datasets/hover_dataset_train_correct_yaw_tau_006.npz
+  val_path: ../Simulation/datasets/hover_dataset_val_correct_yaw_tau_006.npz
+  test_path: ../Simulation/datasets/hover_dataset_test_correct_yaw_tau_006.npz
+  normalization_dataset_path: ../Simulation/datasets/hover_dataset_correct_yaw_tau_006.npz
   bebop_model: 'bebop2'  # Select 'bebop1' for the original limits or 'bebop2' to derive limits from the chosen dataset
   # Min/max bounds are derived from train_path and reused for validation/test/simulation.
   # Set normalization_dataset_path only if the reference normalization dataset differs.
-  # Embedded dataset metadata is checked before allocating the full arrays.
-  # The currently available corrected-sign files declare tau=0.04.
-  expected_tau: 0.04
+  expected_tau: 0.06
   expected_rotor_yaw_sign: 1.0
   normalized: true
   with_noise: false
   with_bias: false
-  with_delay: true
+  with_delay: false
   delay_steps: 1
   dt_input: true
 
@@ -43,7 +49,7 @@ sequencing:  # Sliding-window extraction for history-based models
   seq_len: 1
 
 dataloader:  # Shared loader settings for train/validation
-  batch_size: 32
+  batch_size: 8
   num_workers: 8
   pin_memory: false
   drop_last: true

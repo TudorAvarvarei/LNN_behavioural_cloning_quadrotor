@@ -23,7 +23,10 @@ from typing import Iterable, Optional, Type
 
 import ncps as kncp
 import numpy as np
-import snntorch as snn
+try:
+    import snntorch as snn
+except ImportError:  # Optional: only the legacy SNN baseline needs this package.
+    snn = None
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -88,8 +91,8 @@ class ConvCfC(nn.Module):
         
         if timespans is not None:
             timespans = timespans.view(batch_size, seq_len, -1)
-            if timespans.shape[-1] == 1:
-                timespans = timespans.expand(batch_size, seq_len, self.rnn.state_size)
+            # if timespans.shape[-1] == 1:
+            #     timespans = timespans.expand(batch_size, seq_len, self.rnn.state_size)
 
         return self.rnn(x, hx, timespans)
 
@@ -241,6 +244,8 @@ class SNN(nn.Module):
         learn_threshold=False,
     ):
         super().__init__()
+        if snn is None:
+            raise ImportError("The optional SNN baseline requires the 'snntorch' package.")
 
         self.policy_fc1 = nn.Linear(input_dim, hidden_dim)
         self.policy_lif1 = snn.Leaky(beta=beta, reset_mechanism=reset_type, reset_delay=reset_delay)
