@@ -24,8 +24,8 @@ import torch
 from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnv
 
-from utils.dynamics_models import quadrotor_sim_matlab_randomized
-from utils.quadrotor_sim import body_to_world_state, world_to_body_state
+from ..utils.dynamics_models import quadrotor_sim_matlab_randomized
+from ..utils.quadrotor_sim import body_to_world_state, world_to_body_state
 
 
 FIGURE8_RADIUS = 1.5
@@ -710,6 +710,10 @@ class Bebop2Figure8GatesEnv(VecEnv):
         passed_gate_plane = (pos_old_projected < 0.0) & (pos_new_projected > 0.0)
         gate_passed = passed_gate_plane & np.all(np.abs(pos_new - pos_gate) < self.gate_size / 2.0, axis=1)
         gate_collision = passed_gate_plane & np.any(np.abs(pos_new - pos_gate) > self.gate_size / 2.0, axis=1)
+
+        # Passing a gate is the sparse task objective. Keep terminal penalties
+        # below so a simultaneous crash still takes precedence over this reward.
+        rewards[gate_passed] = 1.0
 
         ground_collision = pos_new[:, 2] > 0.0
         out_of_bounds = np.any(np.abs(pos_new[:, 0:2]) > 5.0, axis=1)

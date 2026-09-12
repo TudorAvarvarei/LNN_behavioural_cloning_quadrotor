@@ -12,10 +12,10 @@ from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.torch_layers import FlattenExtractor
 from stable_baselines3.common.type_aliases import Schedule
 
-from utils.config import load_yaml
-from utils.data import get_norm_vectors
-from utils.quadrotor_sim import build_lightning_model
-from legacy_ppo.drone_ppo_sb3 import LogStdClampMixin
+from .utils.config import load_yaml
+from .utils.data import get_norm_vectors
+from .utils.quadrotor_sim import build_lightning_model
+from .legacy_ppo.drone_ppo_sb3 import LogStdClampMixin
 
 
 class BCActorCriticExtractor(th.nn.Module):
