@@ -13,7 +13,6 @@ This is the non-legacy training entrypoint. It uses:
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import os
 import re
@@ -47,9 +46,10 @@ from .legacy_ppo.drone_ppo_sb3 import (
     resolve_algorithm,
 )
 from .utils.animation import animate
-from .utils.dynamics_models import quadrotor_sim_matlab, quadrotor_sim_matlab_randomized
+from .utils.dynamics_models import quadrotor_sim_matlab
 from .utils.networks_LNN import CFC, ConvCfC
 from .utils.quadrotor_sim import body_to_world_state
+from .utils.plotting import plot_all_signals, plot_action_rollouts
 
 
 RL_ROOT = _RL_ROOT
@@ -92,14 +92,46 @@ def _torch_load_zipfile_compat():
         th.load = original_load
 
 
-def _track_artifact_name(track: str) -> str:
-    return "bebop2_waypoints" if track == "square_waypoints" else track
-
-
 def _canonical_policy_type(policy_type: str) -> str:
     return {"mlp": "ppo", "cfc": "recurrent_ppo"}.get(
         policy_type, policy_type
     )
+
+
+def _action_output_stem(args: argparse.Namespace) -> Path:
+    if args.action_plot_output:
+        output = Path(args.action_plot_output)
+        return output.with_suffix("") if output.suffix else output
+    checkpoint_stem = _safe_filename(Path(args.cont).stem)
+    track_artifact = _track_artifact_name(args.track)
+    return RL_OUTPUT_ROOT / "action_plots" / track_artifact / args.policy_type / checkpoint_stem
+
+
+def _initialize_action_mean_at_midpoint(model) -> np.ndarray:
+    """Center a fresh Gaussian policy on the environment action range."""
+    action_head = getattr(model.policy, "action_net", None)
+    action_bias = getattr(action_head, "bias", None)
+    if action_bias is None:
+        raise RuntimeError("The selected policy has no trainable action-output bias to initialize.")
+
+    action_midpoint = 0.5 * (
+        np.asarray(model.action_space.low, dtype=np.float32)
+        + np.asarray(model.action_space.high, dtype=np.float32)
+    )
+    if action_bias.numel() != action_midpoint.size:
+        raise RuntimeError(
+            "Policy action-output size does not match the environment action-space size."
+        )
+
+    with th.no_grad():
+        action_bias.copy_(
+            th.as_tensor(
+                action_midpoint,
+                dtype=action_bias.dtype,
+                device=action_bias.device,
+            ).reshape_as(action_bias)
+        )
+    return action_midpoint
 
 
 class _ContinuousTimeRNN(th.nn.Module):
@@ -252,18 +284,11 @@ class RecurrentActorCriticConvCfCPolicy(RecurrentActorCriticCfCPolicy):
 def _state_to_absolute_position(state: np.ndarray, target: np.ndarray) -> np.ndarray:
     return target + body_to_world_state(state)[0:3]
 
+def _track_artifact_name(track: str) -> str:
+    return "bebop2_waypoints" if track == "square_waypoints" else track
 
 def _safe_filename(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_")
-
-
-def _action_output_stem(args: argparse.Namespace) -> Path:
-    if args.action_plot_output:
-        output = Path(args.action_plot_output)
-        return output.with_suffix("") if output.suffix else output
-    checkpoint_stem = _safe_filename(Path(args.cont).stem)
-    track_artifact = _track_artifact_name(args.track)
-    return RL_OUTPUT_ROOT / "action_plots" / track_artifact / args.policy_type / checkpoint_stem
 
 
 def _signals_output_path(args: argparse.Namespace) -> Path:
@@ -273,12 +298,6 @@ def _signals_output_path(args: argparse.Namespace) -> Path:
     checkpoint_stem = _safe_filename(Path(args.cont).stem)
     track_artifact = _track_artifact_name(args.track)
     return RL_OUTPUT_ROOT / "signal_plots" / track_artifact / args.policy_type / f"{checkpoint_stem}.png"
-
-
-def _commands01_to_rpm(actions01: np.ndarray) -> np.ndarray:
-    info = quadrotor_sim_matlab.INFO
-    return info.omega_min + np.clip(actions01, 0.0, 1.0) * (info.omega_max - info.omega_min)
-
 
 def _synchronize_recurrent_timespan(model, args: argparse.Namespace) -> None:
     """Use the environment dt as the sole time source for loaded CfC/LTC policies."""
@@ -318,107 +337,6 @@ def _synchronize_recurrent_timespan(model, args: argparse.Namespace) -> None:
         f"Unified recurrent timestep: dt=timespan={timespan:.9g}s "
         f"({1.0 / timespan:.3f} Hz) | modules={','.join(updated_modules)}"
     )
-
-
-def _print_action_stats(label: str, actions01: np.ndarray, rpm: np.ndarray) -> None:
-    if len(actions01) < 2:
-        print(f"{label}: not enough action samples for delta stats.")
-        return
-    delta_cmd = np.diff(actions01, axis=0)
-    delta_rpm = np.diff(rpm, axis=0)
-    max_abs_delta_cmd = np.max(np.abs(delta_cmd), axis=0)
-    mean_abs_delta_cmd = np.mean(np.abs(delta_cmd), axis=0)
-    max_abs_delta_rpm = np.max(np.abs(delta_rpm), axis=0)
-    mean_abs_delta_rpm = np.mean(np.abs(delta_rpm), axis=0)
-    stats = []
-    for idx in range(4):
-        stats.append(
-            f"u{idx + 1}: max_delta={max_abs_delta_cmd[idx]:.4f} "
-            f"({max_abs_delta_rpm[idx]:.1f} rpm), "
-            f"mean_delta={mean_abs_delta_cmd[idx]:.4f} ({mean_abs_delta_rpm[idx]:.1f} rpm)"
-        )
-    print(f"{label} action smoothness | " + " | ".join(stats))
-
-
-def _save_action_csv(path: Path, rollouts: list[dict[str, np.ndarray]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="") as csv_file:
-        writer = csv.writer(csv_file)
-        writer.writerow(
-            [
-                "episode",
-                "step",
-                "time_s",
-                "u1_rpm",
-                "u2_rpm",
-                "u3_rpm",
-                "u4_rpm",
-                "du1_rpm",
-                "du2_rpm",
-                "du3_rpm",
-                "du4_rpm",
-            ]
-        )
-        for episode_idx, rollout in enumerate(rollouts, start=1):
-            actions01 = np.asarray(rollout["actions"], dtype=np.float64)
-            rpm = _commands01_to_rpm(actions01)
-            delta_rpm = np.vstack([np.zeros((1, 4), dtype=np.float64), np.diff(rpm, axis=0)])
-            for step_idx, (time_s, action_row, rpm_row, delta_row) in enumerate(
-                zip(rollout["t"], actions01, rpm, delta_rpm, strict=True)
-            ):
-                writer.writerow([episode_idx, step_idx, time_s, *rpm_row, *delta_row])
-
-
-def _plot_action_rollouts(
-    rollouts: list[dict[str, np.ndarray]],
-    args: argparse.Namespace,
-    title: str,
-) -> None:
-    if not rollouts:
-        return
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    output_stem = _action_output_stem(args)
-    output_stem.parent.mkdir(parents=True, exist_ok=True)
-    png_path = output_stem.with_suffix(".png")
-    csv_path = output_stem.with_suffix(".csv")
-
-    fig, axes = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
-    colors = ["tab:blue", "tab:orange", "tab:green", "tab:red"]
-    for episode_idx, rollout in enumerate(rollouts, start=1):
-        actions01 = np.asarray(rollout["actions"], dtype=np.float64)
-        rpm = _commands01_to_rpm(actions01)
-        time_s = np.asarray(rollout["t"], dtype=np.float64)
-        alpha = 0.95 if len(rollouts) == 1 else 0.35
-        for motor_idx in range(4):
-            suffix = "" if len(rollouts) == 1 else f" ep{episode_idx}"
-            axes[motor_idx].plot(
-                time_s,
-                rpm[:, motor_idx],
-                color=colors[motor_idx],
-                alpha=alpha,
-                linewidth=1.1,
-                label=f"motor {motor_idx + 1}{suffix}",
-            )
-        _print_action_stats(f"Episode {episode_idx}", actions01, rpm)
-
-    for motor_idx, ax in enumerate(axes):
-        ax.set_ylabel(f"motor {motor_idx + 1}\n[rpm]")
-        ax.grid(True, alpha=0.25)
-        ax.legend(loc="upper right", fontsize=8)
-    axes[-1].set_xlabel("time [s]")
-    fig.suptitle(title)
-    fig.tight_layout()
-    fig.savefig(png_path, dpi=160)
-    plt.close(fig)
-
-    _save_action_csv(csv_path, rollouts)
-    print(f"Action plot saved to {png_path}")
-    print(f"Action CSV saved to {csv_path}")
-
 
 def make_env(
     args: argparse.Namespace,
@@ -585,6 +503,12 @@ def train(args: argparse.Namespace) -> None:
             policy_kwargs=policy_kwargs,
             **algo_kwargs,
         )
+        if figure8:
+            action_midpoint = _initialize_action_mean_at_midpoint(model)
+            print(
+                "Initialized policy action mean at the figure-8 action-space midpoint: "
+                f"{action_midpoint.tolist()}"
+            )
 
     _synchronize_recurrent_timespan(model, args)
 
@@ -748,7 +672,7 @@ def render(args: argparse.Namespace) -> None:
             show_window=args.auto_play or not args.record,
         )
         if args.plot_actions and figure8_actions:
-            _plot_action_rollouts(
+            plot_action_rollouts(
                 [
                     {
                         "actions": np.asarray(figure8_actions, dtype=np.float64),
@@ -759,10 +683,9 @@ def render(args: argparse.Namespace) -> None:
                 title=f"{args.track} {args.policy_type} actions - {Path(args.cont).name}",
             )
         if args.plot_signals and figure8_actions:
-            from ..simulators.Simulator_gazebo_square_C import _plot_all_signals
 
             signals_output = _signals_output_path(args)
-            _plot_all_signals(
+            plot_all_signals(
                 states_world=np.asarray(figure8_states_world, dtype=np.float64),
                 actions=np.asarray(figure8_actions, dtype=np.float64),
                 dt=args.dt,
@@ -796,9 +719,9 @@ def render(args: argparse.Namespace) -> None:
         )
 
     if args.plot_actions:
-        _plot_action_rollouts(
+        plot_action_rollouts(
             rollouts,
-            args,
+            output_stem=_action_output_stem(args),
             title=f"{args.track} {args.policy_type} actions - {Path(args.cont).name}",
         )
 

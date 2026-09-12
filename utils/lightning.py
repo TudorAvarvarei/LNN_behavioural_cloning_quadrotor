@@ -30,6 +30,7 @@ import numpy as np
 import time
 import utils.normalization_limits as norm  # physical constants
 from utils.data import get_norm_vectors  # normalization helper
+from .time_processing import call_with_timespans, split_time_channel
 
 class Lightning_Model(L.LightningModule):
     """
@@ -76,9 +77,8 @@ class Lightning_Model(L.LightningModule):
     def forward(self, x, hx=None, timespans=None):
         # Separate time channel if present
         if self.with_time and timespans is None:
-            timespans = x[:, :, -1:]
-            x = x[:, :, :-1]
-        return self.model(x, hx, timespans)
+            x, timespans = self._split_time_channel(x)
+        return call_with_timespans(self.model, x, hx=hx, timespans=timespans)
 
     def configure_optimizers(self):
         # Use Adam optimizer with validation-loss plateau scheduling.
@@ -112,16 +112,7 @@ class Lightning_Model(L.LightningModule):
         representation so there is only one place that needs to understand how
         time is packed into the dataset tensors.
         """
-        if not self.with_time:
-            return x, None
-
-        if x.ndim == 3:
-            return x[:, :, :-1], x[:, :, -1:]
-
-        if x.ndim == 4:
-            return x[:, :, :, :-1], x[:, :, :, -1:]
-
-        raise ValueError(f"Unsupported input rank for time splitting: {x.shape}")
+        return split_time_channel(x, self.with_time)
 
     def _unwrap_model_output(self, output):
         """
@@ -138,13 +129,15 @@ class Lightning_Model(L.LightningModule):
         input preparation and output unwrapping as the batch path.
         """
         if not stepwise:
-            return self._unwrap_model_output(self.model(x, timespans=timespans))
+            return self._unwrap_model_output(call_with_timespans(self.model, x, timespans=timespans))
 
         hidden_state = None
         predictions = []
         for i in range(x.shape[1]):
             step_timespans = None if timespans is None else timespans[:, i:(i + 1), ...]
-            output = self.model(x[:, i:(i + 1), ...], hx=hidden_state, timespans=step_timespans)
+            output = call_with_timespans(
+                self.model, x[:, i:(i + 1), ...], hx=hidden_state, timespans=step_timespans
+            )
             y_hat = self._unwrap_model_output(output)
             hidden_state = output[1] if isinstance(output, tuple) else None
             predictions.append(y_hat)

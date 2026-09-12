@@ -22,9 +22,9 @@ from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnv
 
 from ..bc_policy import FrozenBCController
-from .utils.data import get_norm_vectors
-from .utils.dynamics_models import quadrotor_sim_matlab, set_dynamics_model
-from .utils.quadrotor_sim import STATE_LABELS, body_to_world_state, integrate_state, world_to_body_state
+from ..utils.data import get_norm_vectors
+from ..utils.dynamics_models import quadrotor_sim_matlab, set_dynamics_model
+from ..utils.quadrotor_sim import STATE_LABELS, body_to_world_state, integrate_state, world_to_body_state
 
 
 DEFAULT_SQUARE_WAYPOINTS = np.asarray(
