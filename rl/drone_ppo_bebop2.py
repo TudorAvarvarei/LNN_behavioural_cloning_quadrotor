@@ -500,6 +500,7 @@ def train(args: argparse.Namespace) -> None:
             n_epochs=args.n_epochs,
             verbose=1,
             device=args.device,
+            seed=args.seed,
             policy_kwargs=policy_kwargs,
             **algo_kwargs,
         )
@@ -781,18 +782,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cell-size", type=int, default=64)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--max-log-std", type=float, default=-1.5)
-    parser.add_argument("--rollout-fragment-length", type=int, default=512)
+    parser.add_argument("--rollout-fragment-length", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=4096)
     parser.add_argument("--gamma", type=float, default=0.999)
-    parser.add_argument("--lam", type=float, default=0.95)
+    parser.add_argument("--lam", type=float, default=0.97)
     parser.add_argument("--clip-param", type=float, default=0.1)
-    parser.add_argument("--entropy-coeff", type=float, default=0.001)
+    parser.add_argument("--entropy-coeff", type=float, default=0.005)
     parser.add_argument("--vf-coeff", type=float, default=0.5)
     parser.add_argument("--total-timesteps", type=int, default=100_000_000)
-    parser.add_argument("--checkpoint-freq", type=int, default=100_000)
+    parser.add_argument("--checkpoint-freq", type=int, default=78_125)
     parser.add_argument("--tensorboard-log", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--n-epochs", type=int, default=8)
+    parser.add_argument("--n-epochs", type=int, default=6)
+    parser.add_argument(
+        "--recurrent-critic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Give the critic its own recurrent state. This is useful under partial "
+            "observability; --no-recurrent-critic preserves the historical feedforward critic."
+        ),
+    )
     parser.add_argument("--cfc-timespan", type=float, default=0.01)
     parser.add_argument(
         "--cfc-use-dt",
@@ -807,7 +817,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--policy-type",
         choices=("mlp", "rnn", "ct_rnn", "cfc", "conv_cfc", "ppo", "recurrent_ppo", "recurrent_ppo_ltc", "recurrent_ppo_ncp_cfc", "bc_ppo", "residual_ppo"),
-        default="rnn",
+        default="cfc",
     )
     parser.add_argument(
         "--ctrnn-time-constant",
@@ -852,7 +862,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dist-error", type=float, default=0.2, help="Waypoint switch distance in meters.")
     parser.add_argument("--gate-size", type=float, default=1.5)
     parser.add_argument("--gates-ahead", type=int, default=1)
-    parser.add_argument("--integration-method", default="rk4")
+    parser.add_argument("--integration-method", default="heun")
     parser.add_argument("--implicit-iters", type=int, default=1)
     parser.add_argument("--initialize-at-random-waypoints", action="store_true")
     parser.add_argument("--initialize-at-random-gates", action="store_true")
@@ -911,7 +921,7 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help="Invert the target-relative yaw supplied to the policy.",
     )
-    parser.add_argument("--normalize-observations", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--normalize-observations", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--randomize-external-moments", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--render-steps", type=int, default=2000)
@@ -954,13 +964,14 @@ def parse_args() -> argparse.Namespace:
 
 def resolve_bebop2_algorithm(args):
     canonical_policy = _canonical_policy_type(args.policy_type)
+    recurrent_critic = bool(getattr(args, "recurrent_critic", False))
     if canonical_policy == "conv_cfc":
         policy_kwargs = dict(
             features_extractor_class=FlattenExtractor,
             share_features_extractor=True,
             normalize_images=False,
             shared_lstm=False,
-            enable_critic_lstm=False,
+            enable_critic_lstm=recurrent_critic,
             lstm_hidden_size=args.cell_size,
             cfc_timespan=args.dt if args.cfc_use_dt else None,
             cfc_kwargs=dict(mixed_memory=False),
@@ -974,7 +985,7 @@ def resolve_bebop2_algorithm(args):
             share_features_extractor=True,
             normalize_images=False,
             shared_lstm=False,
-            enable_critic_lstm=False,
+            enable_critic_lstm=recurrent_critic,
             lstm_hidden_size=args.cell_size,
             cfc_timespan=args.dt,
             cfc_kwargs={},
@@ -1009,7 +1020,17 @@ def resolve_bebop2_algorithm(args):
         ppo_args.cfc_timespan = ppo_args.dt if args.cfc_use_dt else None
     else:
         ppo_args.cfc_timespan = ppo_args.dt
-    return resolve_algorithm(ppo_args)
+    algo_cls, policy_class, policy_kwargs = resolve_algorithm(ppo_args)
+    if canonical_policy in {
+        "recurrent_ppo",
+        "recurrent_ppo_ltc",
+        "recurrent_ppo_ncp_cfc",
+    }:
+        # The legacy resolver historically hard-coded a feedforward critic.
+        # Override that policy kwarg here so the non-legacy entrypoint exposes
+        # a controlled recurrent-critic ablation without changing old runs.
+        policy_kwargs["enable_critic_lstm"] = recurrent_critic
+    return algo_cls, policy_class, policy_kwargs
 
 
 if __name__ == "__main__":

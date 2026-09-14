@@ -720,6 +720,7 @@ class Bebop2Figure8GatesEnv(VecEnv):
         out_of_bounds |= pos_new[:, 2] < -7.0
         out_of_bounds |= np.any(np.abs(new_sim_states[:, 9:12]) > 1000.0, axis=1)
         rewards[ground_collision] = -10.0
+        rewards[gate_collision] = -10.0
         rewards[out_of_bounds] = -10.0
         max_steps_reached = self.step_counts >= self.max_steps
 

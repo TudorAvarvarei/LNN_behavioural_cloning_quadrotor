@@ -15,7 +15,7 @@ import torch
 import os
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
-from utils.normalization_limits import get_normalization_limits
+from .normalization_limits import get_normalization_limits
 
 
 def expand_feature_labels(labels):
