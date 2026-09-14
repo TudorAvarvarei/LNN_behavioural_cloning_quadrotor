@@ -133,6 +133,22 @@ When `model.type: ncp`, the following are used:
 The refactored pipeline builds NCP controllers as `CfC` models with an
 `ncps.wirings.NCP(...)` wiring.
 
+Time inputs are prepared by `utils/time_processing.py` for the shared training,
+testing, and simulation paths. The last `dt`/`t` feature is separated into one
+elapsed time per sample and recurrent step, shaped `(batch, sequence)`. For
+history windows, the newest sample supplies the elapsed time. This processing
+preserves the existing time values and feature normalization for every model;
+baselines that do not use elapsed time continue to ignore it.
+
+CfC and LTC use the original `ncps.torch` classes. With explicit timespans,
+`torch.vmap` batches their original single-trajectory sequence calls after any
+convolutional/MLP preprocessing. This avoids the per-step `.squeeze()` problem
+in NCPS 1.0.1 for batches larger than one, including NCP layers with different
+widths. No custom liquid cells or recurrent equations are used, and checkpoint
+parameter names remain the same. When calling a bare NCPS core outside the
+shared Lightning/frontend path, use `call_with_timespans(core, x, hx, timespans)`
+from that utility for the same batching behavior.
+
 ### Global network scaling
 
 Use:
