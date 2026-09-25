@@ -9,7 +9,7 @@ from ..analysis.io import write_json
 from ..analysis.linear_probe import fit_episode_ridge_probe
 from ..analysis.plotting import plot_event_traces, plot_probe_r2, plot_recovery_trace
 from ..analysis.recovery import recovery_metrics
-from ..analysis.recurrent_analysis import save_recurrent_analysis
+from ..analysis.recurrent_analysis import save_recurrent_analysis, summarize_internals_by_gate_phase
 from ..analysis.rollout import load_steps
 
 
@@ -20,11 +20,19 @@ def main() -> None:
     summary.add_argument("--result", required=True)
     summary.add_argument("--event", default="gate_crossing", choices=(
         "episode_start", "gate_approach", "gate_crossing", "dropout_onset", "observation_restoration", "perturbation_onset", "failure",
+        "perturbation_recovery",
     ))
     summary.add_argument("--pre", type=float, default=0.5)
     summary.add_argument("--post", type=float, default=1.0)
     summary.add_argument("--neurons", type=int, nargs="*")
     summary.add_argument("--outcome", choices=("all", "success", "failure"), default="all")
+
+    phases = commands.add_parser(
+        "phases", help="Summarize CfC/LTC internals by Figure-8 gate-relative phase."
+    )
+    phases.add_argument("--result", required=True)
+    phases.add_argument("--gate-approach-distance", type=float, default=1.0)
+    phases.add_argument("--post-gate", type=float, default=0.25)
 
     probe = commands.add_parser("probe")
     probe.add_argument("--result", required=True)
@@ -49,6 +57,14 @@ def main() -> None:
         if event_path.exists():
             plot_event_traces(event_path, result_dir / "figures" / f"event_{args.event}.png")
         print(result_dir / "recurrent_summary.json")
+    elif args.command == "phases":
+        summarize_internals_by_gate_phase(
+            result_dir,
+            gate_approach_distance=args.gate_approach_distance,
+            post_gate_s=args.post_gate,
+        )
+        print(result_dir / "internal_quantities_by_gate_phase.csv")
+        print(result_dir / "internal_quantities_by_gate_phase.json")
     elif args.command == "probe":
         steps = load_steps(result_dir)
         if steps["hidden_state"].shape[1] == 0:

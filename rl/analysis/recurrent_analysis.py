@@ -7,7 +7,7 @@ from typing import Iterable
 
 import numpy as np
 
-from .io import read_json, write_json
+from .io import read_json, write_json, write_rows_csv
 from .rollout import load_steps
 
 
@@ -52,6 +52,126 @@ def summarize_recurrent(result_dir: str | Path) -> dict[str, object]:
     return result
 
 
+def summarize_internals_by_gate_phase(
+    result_dir: str | Path,
+    *,
+    gate_approach_distance: float = 1.0,
+    post_gate_s: float = 0.25,
+) -> dict[str, object]:
+    """Summarize recurrent internals in Figure-8 gate-relative phases.
+
+    The phases are mutually exclusive. ``post_gate`` has first priority and
+    covers the crossing sample through ``post_gate_s`` after every crossing.
+    Remaining samples within ``gate_approach_distance`` of the active gate are
+    ``final_gate_approach``; all other samples are ``between_gates``.
+    """
+
+    result_dir = Path(result_dir)
+    if gate_approach_distance <= 0.0:
+        raise ValueError("gate_approach_distance must be positive.")
+    if post_gate_s < 0.0:
+        raise ValueError("post_gate_s must be non-negative.")
+
+    steps = load_steps(result_dir)
+    metadata = read_json(result_dir / "metadata.json")
+    observation = np.asarray(steps["observation"], dtype=np.float64)
+    episode_ids = np.asarray(steps["episode_id"])
+    time_s = np.asarray(steps["time_s"], dtype=np.float64)
+    crossings = np.asarray(steps["gate_crossing"], dtype=bool)
+    if observation.ndim != 2 or observation.shape[1] < 3:
+        raise ValueError("Rollout observation must contain the 3-D relative gate position.")
+
+    distance = np.linalg.norm(observation[:, :3], axis=1)
+    post_gate = np.zeros(len(distance), dtype=bool)
+    for crossing_index in np.flatnonzero(crossings):
+        same_episode = episode_ids == episode_ids[crossing_index]
+        elapsed = time_s - time_s[crossing_index]
+        post_gate |= same_episode & (elapsed >= 0.0) & (elapsed <= post_gate_s + 1e-12)
+
+    final_approach = (distance <= gate_approach_distance) & ~post_gate
+    phase_masks = {
+        "between_gates": ~(post_gate | final_approach),
+        "final_gate_approach": final_approach,
+        "post_gate": post_gate,
+    }
+    quantity_names = {
+        "cfc_gate": "cfc_interpolation_gate",
+        "cfc_tau": "cfc_effective_time_constant",
+        "ltc_tau": "ltc_incoming_effective_time_constant",
+    }
+    rows: list[dict[str, object]] = []
+    quantities: dict[str, dict[str, object]] = {}
+    for stored_name, output_name in quantity_names.items():
+        if stored_name not in steps:
+            continue
+        values = np.asarray(steps[stored_name], dtype=np.float64)
+        if values.ndim == 1:
+            values = values[:, None]
+        if values.ndim != 2 or len(values) != len(distance):
+            raise ValueError(f"{stored_name} must have shape (steps, neurons).")
+        quantities[output_name] = {}
+        for phase, mask in phase_masks.items():
+            selected = values[mask]
+            finite = selected[np.isfinite(selected)]
+            if not len(finite):
+                stats: dict[str, object] = {
+                    "timesteps": int(np.count_nonzero(mask)),
+                    "episodes": int(len(np.unique(episode_ids[mask]))),
+                    "neurons": int(values.shape[1]),
+                    "finite_values": 0,
+                    "overall_mean": None,
+                    "overall_std": None,
+                    "overall_min": None,
+                    "overall_q25": None,
+                    "overall_median": None,
+                    "overall_q75": None,
+                    "overall_max": None,
+                }
+            else:
+                stats = {
+                    "timesteps": int(np.count_nonzero(mask)),
+                    "episodes": int(len(np.unique(episode_ids[mask]))),
+                    "neurons": int(values.shape[1]),
+                    "finite_values": int(len(finite)),
+                    "overall_mean": float(np.mean(finite)),
+                    "overall_std": float(np.std(finite)),
+                    "overall_min": float(np.min(finite)),
+                    "overall_q25": float(np.quantile(finite, 0.25)),
+                    "overall_median": float(np.median(finite)),
+                    "overall_q75": float(np.quantile(finite, 0.75)),
+                    "overall_max": float(np.max(finite)),
+                }
+            quantities[output_name][phase] = stats
+            rows.append({"phase": phase, "quantity": output_name, **stats})
+
+    if not quantities:
+        raise ValueError(
+            "No CfC/LTC internals found in steps.npz; evaluate with "
+            "--record-recurrent --record-internals."
+        )
+    result: dict[str, object] = {
+        "phase_definition": {
+            "between_gates": "Outside the final-approach radius and outside the post-crossing window.",
+            "final_gate_approach": (
+                f"Within {gate_approach_distance:g} m of the active gate, excluding post-crossing samples."
+            ),
+            "post_gate": f"From gate crossing through {post_gate_s:g} s after crossing.",
+            "priority": "post_gate, then final_gate_approach, then between_gates",
+        },
+        "gate_approach_distance_m": float(gate_approach_distance),
+        "post_gate_s": float(post_gate_s),
+        "gate_crossings": int(np.count_nonzero(crossings)),
+        "quantities": quantities,
+        "interpretation_note": (
+            "The default CfC interpolation gate is dimensionless and is not a membrane time constant. "
+            "The LTC quantity is the incoming-state effective time constant."
+        ),
+    }
+    write_json(result_dir / "internal_quantities_by_gate_phase.json", result)
+    write_rows_csv(result_dir / "internal_quantities_by_gate_phase.csv", rows)
+    return result
+
+
 def align_events(
     result_dir: str | Path,
     event: str,
@@ -72,6 +192,7 @@ def align_events(
         "dropout_onset": "dropout_onset",
         "observation_restoration": "observation_restoration",
         "perturbation_onset": "perturbation_onset",
+        "perturbation_recovery": "perturbation_recovery",
         "failure": "terminated",
         "episode_start": "episode_start",
         "gate_approach": "gate_approach",
@@ -80,6 +201,23 @@ def align_events(
         raise ValueError(f"Unknown event: {event}")
     if event == "episode_start":
         flags = np.r_[True, np.diff(steps["episode_id"]) != 0]
+    elif event == "perturbation_recovery":
+        recovery_path = Path(result_dir) / "recovery_perturbation_onset.json"
+        if not recovery_path.exists():
+            raise ValueError("Run analyze_recurrent recovery for perturbation_onset before aligning recovery events.")
+        recovery = read_json(recovery_path)
+        flags = np.zeros(len(steps["episode_id"]), dtype=bool)
+        for row in recovery.get("events", []):
+            if row.get("recovery_time_s") is None:
+                continue
+            episode = int(row["episode_id"])
+            onset = np.flatnonzero(
+                (steps["episode_id"] == episode) & np.asarray(steps["perturbation_onset"], dtype=bool)
+            )
+            if onset.size:
+                recovery_index = int(onset[0] + round(float(row["recovery_time_s"]) / dt))
+                if recovery_index < len(flags) and steps["episode_id"][recovery_index] == episode:
+                    flags[recovery_index] = True
     elif event == "gate_approach":
         distance = np.linalg.norm(steps["observation"][:, 0:3], axis=1)
         near = distance <= gate_approach_distance
@@ -137,6 +275,20 @@ def align_events(
         signals[name] = aligned
         signals[f"{name}_mean"] = np.nanmean(aligned, axis=0) if len(aligned) else np.full(len(offsets), np.nan)
         signals[f"{name}_std"] = np.nanstd(aligned, axis=0) if len(aligned) else np.full(len(offsets), np.nan)
+    if steps["hidden_state"].shape[1]:
+        hidden = np.asarray(steps["hidden_state"], dtype=np.float64)
+        aligned = np.full((len(event_indices), len(offsets)), np.nan, dtype=np.float64)
+        for row, center in enumerate(event_indices):
+            reference = center - 1
+            if reference < 0 or episode_ids[reference] != episode_ids[center]:
+                reference = center
+            indices = center + offsets
+            valid = (indices >= 0) & (indices < len(hidden))
+            valid &= episode_ids[np.clip(indices, 0, len(hidden) - 1)] == episode_ids[center]
+            aligned[row, valid] = np.linalg.norm(hidden[indices[valid]] - hidden[reference], axis=1)
+        signals["hidden_displacement"] = aligned
+        signals["hidden_displacement_mean"] = np.nanmean(aligned, axis=0) if len(aligned) else np.full(len(offsets), np.nan)
+        signals["hidden_displacement_std"] = np.nanstd(aligned, axis=0) if len(aligned) else np.full(len(offsets), np.nan)
     return signals
 
 

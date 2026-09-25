@@ -10,6 +10,11 @@ from typing import Any, Mapping
 
 import numpy as np
 
+try:  # Support both ``rl.*`` scripts and the installed package namespace.
+    from analysis.interventions import freeze_liquid_dynamics, load_nominal_liquid_value
+except ImportError:
+    from ...analysis.interventions import freeze_liquid_dynamics, load_nominal_liquid_value
+
 from .environment import (
     apply_initial_condition_scale,
     apply_state_perturbation,
@@ -46,6 +51,15 @@ class PerturbationConfig:
 
 
 @dataclasses.dataclass
+class PolicyObservationPerturbation:
+    """Evaluation-only corruption in the exact observation coordinates seen by SB3."""
+
+    bias: float = 0.0
+    noise_std: float = 0.0
+    indices: tuple[int, ...] = ()
+
+
+@dataclasses.dataclass
 class RolloutConfig:
     checkpoint: str
     output_dir: str
@@ -56,11 +70,16 @@ class RolloutConfig:
     device: str = "auto"
     record_recurrent: bool = False
     record_internals: bool = False
+    memory_reset_interval: int = 0
+    freeze_liquid_from_result: str | None = None
     env_overrides: dict[str, Any] = dataclasses.field(default_factory=dict)
     policy_dt: float | None = None
     dropout: DropoutConfig = dataclasses.field(default_factory=DropoutConfig)
     initial_condition: InitialConditionConfig = dataclasses.field(default_factory=InitialConditionConfig)
     perturbation: PerturbationConfig = dataclasses.field(default_factory=PerturbationConfig)
+    policy_observation_perturbation: PolicyObservationPerturbation = dataclasses.field(
+        default_factory=PolicyObservationPerturbation
+    )
 
 
 def _hidden_array(state) -> np.ndarray | None:
@@ -205,6 +224,10 @@ def collect_rollouts(config: RolloutConfig) -> Path:
 
     if config.episodes <= 0:
         raise ValueError("episodes must be positive.")
+    if config.memory_reset_interval < 0:
+        raise ValueError("memory_reset_interval cannot be negative.")
+    if config.policy_observation_perturbation.noise_std < 0.0:
+        raise ValueError("policy observation noise_std cannot be negative.")
     output = Path(config.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     (output / "figures").mkdir(exist_ok=True)
@@ -217,6 +240,21 @@ def collect_rollouts(config: RolloutConfig) -> Path:
         policy_dt=config.policy_dt,
     )
     install_terminal_state_capture(env)
+    freeze_context = None
+    freeze_metadata = None
+    if config.freeze_liquid_from_result is not None:
+        quantity, nominal_value = load_nominal_liquid_value(model, config.freeze_liquid_from_result)
+        freeze_metadata = {
+            "quantity": quantity,
+            "source_result": str(Path(config.freeze_liquid_from_result).resolve()),
+            "per_neuron_nominal_mean": nominal_value.tolist(),
+            "definition": (
+                "CfC: fixed interpolation gate. LTC: fixed cm/total_conductance while "
+                "the synaptic reversal-potential numerator remains dynamic."
+            ),
+        }
+        freeze_context = freeze_liquid_dynamics(model, nominal_value)
+        freeze_context.__enter__()
     all_steps: dict[str, list[np.ndarray | float | int | bool | str]] = {
         key: [] for key in (
             "episode_id", "step", "time_s", "true_state", "observation", "policy_observation",
@@ -224,6 +262,7 @@ def collect_rollouts(config: RolloutConfig) -> Path:
             "reward", "target_index", "target_index_after", "gate_crossing", "terminated",
             "truncated", "termination_reason", "hidden_state", "dropout_active",
             "dropout_onset", "observation_restoration", "perturbation_onset",
+            "memory_reset",
         )
     }
     internal_values: list[np.ndarray] = []
@@ -234,6 +273,7 @@ def collect_rollouts(config: RolloutConfig) -> Path:
     try:
         for episode_id in range(config.episodes):
             episode_seed = config.seed + episode_id
+            perturbation_rng = np.random.default_rng(episode_seed)
             env.seed(episode_seed)
             observation = env.reset()
             apply_initial_condition_scale(
@@ -281,6 +321,29 @@ def collect_rollouts(config: RolloutConfig) -> Path:
                         else (-1 if dropout_event_step is None else dropout_event_step)
                     ),
                 )
+                corruption = config.policy_observation_perturbation
+                corruption_indices = np.asarray(
+                    corruption.indices or tuple(range(policy_observation.shape[1])), dtype=int
+                )
+                if corruption_indices.size and (
+                    np.min(corruption_indices) < 0 or np.max(corruption_indices) >= policy_observation.shape[1]
+                ):
+                    raise ValueError(
+                        f"Policy observation index is outside [0, {policy_observation.shape[1] - 1}]."
+                    )
+                policy_observation = policy_observation.copy()
+                if corruption.bias != 0.0:
+                    policy_observation[:, corruption_indices] += corruption.bias
+                if corruption.noise_std > 0.0:
+                    policy_observation[:, corruption_indices] += perturbation_rng.normal(
+                        0.0, corruption.noise_std, size=(1, len(corruption_indices))
+                    ).astype(np.float32)
+                memory_reset = bool(
+                    config.memory_reset_interval and step > 0 and step % config.memory_reset_interval == 0
+                )
+                if memory_reset:
+                    recurrent_state = None
+                    episode_start = np.ones((1,), dtype=bool)
                 dropout_onset = dropout_active and not previous_dropout
                 observation_restoration = previous_dropout and not dropout_active
                 previous_dropout = dropout_active
@@ -329,6 +392,7 @@ def collect_rollouts(config: RolloutConfig) -> Path:
                 all_steps["dropout_onset"].append(dropout_onset)
                 all_steps["observation_restoration"].append(observation_restoration)
                 all_steps["perturbation_onset"].append(perturb_onset)
+                all_steps["memory_reset"].append(memory_reset)
                 ep_rewards.append(float(reward[0]))
                 ep_actions.append(np.asarray(action[0], dtype=np.float64))
                 ep_commands.append(command)
@@ -358,6 +422,8 @@ def collect_rollouts(config: RolloutConfig) -> Path:
             episode_metric.update(episode_id=episode_id, evaluation_seed=episode_seed)
             episode_rows.append(episode_metric)
     finally:
+        if freeze_context is not None:
+            freeze_context.__exit__(None, None, None)
         env.close()
 
     arrays: dict[str, np.ndarray] = {}
@@ -402,6 +468,10 @@ def collect_rollouts(config: RolloutConfig) -> Path:
             "dropout": dataclasses.asdict(config.dropout),
             "perturbation": dataclasses.asdict(config.perturbation),
             "dropout_stage": "after environment observation construction/normalization, immediately before policy",
+            "policy_observation_perturbation": dataclasses.asdict(config.policy_observation_perturbation),
+            "memory_reset_interval": config.memory_reset_interval,
+            "memory_reset_scope": "actor recurrent state only; explicit observation/action history remains in the environment observation",
+            "liquid_freeze": freeze_metadata,
         },
         "recurrent_recording": config.record_recurrent,
         "internal_recording": {

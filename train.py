@@ -13,7 +13,6 @@ This is the main training entrypoint for the refactored pipeline. The script:
 
 from __future__ import annotations
 
-import argparse
 import json
 import random
 import re
@@ -21,7 +20,6 @@ import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
 
 try:
     import lightning as L
@@ -36,7 +34,7 @@ except ImportError:
 from pytorch_lightning.loggers import WandbLogger
 
 from utils.ablation import DEFAULT_FEATURE_GROUPS, drop_features_from_labels, resolve_ablation_features
-from utils.config import ensure_dir, load_yaml, save_yaml
+from utils.config import ensure_dir, load_yaml, resolve_checkpoint, save_yaml
 from utils.data import DatasetController, get_data, transform_to_sequence
 from utils.lightning import Lightning_Model
 from utils.model_builder import build_controller_network, resolve_scale_factor
@@ -57,6 +55,62 @@ def _maybe_sequence(data: np.ndarray, seq_len: int) -> np.ndarray:
 
 def _sanitize_name_part(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip()).strip("-").lower()
+
+
+def _frontend_name(config: dict) -> str:
+    if config.get("mlp_block", {}).get("value", False):
+        return "mlp"
+    if config.get("conv_block", {}).get("value", False):
+        return "conv"
+    return "none"
+
+
+def _apply_frontend_config(config: dict) -> None:
+    """Resolve the single YAML frontend selector into model-builder flags."""
+    frontend = str(config.get("frontend", _frontend_name(config))).lower()
+    if frontend not in {"conv", "mlp", "none"}:
+        raise ValueError("frontend must be one of: conv, mlp, none.")
+    config["frontend"] = frontend
+    config.setdefault("mlp_block", {})["value"] = frontend == "mlp"
+    config.setdefault("conv_block", {})["value"] = frontend == "conv"
+    sequencing = config.setdefault("sequencing", {})
+    # The convolution expects the explicit history-window dimension. The MLP
+    # and direct recurrent core operate on the ordinary (batch, time, feature)
+    # representation; seq_len=1 would be numerically redundant for them.
+    sequencing["value"] = frontend == "conv"
+    if frontend == "conv":
+        sequencing.setdefault("seq_len", 1)
+
+
+def _initialize_from_checkpoint(
+    model: Lightning_Model,
+    config: dict,
+    project_root: Path,
+) -> Path | None:
+    transfer_cfg = config.setdefault("transfer", {})
+    requested = transfer_cfg.get("initialization_checkpoint")
+    if not requested:
+        transfer_cfg.setdefault("initialization_source", "scratch")
+        transfer_cfg.setdefault("fine_tuning_epochs", None)
+        return None
+
+    checkpoint_path = resolve_checkpoint(str(requested), project_root)
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    state_dict = payload.get("state_dict", payload)
+    try:
+        model.load_state_dict(state_dict, strict=True)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Initialization checkpoint {checkpoint_path} is not architecture-compatible "
+            "with the requested target model. Transfer requires identical parameter names "
+            "and tensor shapes."
+        ) from exc
+
+    transfer_cfg["initialization_checkpoint"] = str(checkpoint_path.resolve())
+    transfer_cfg["initialization_source"] = str(checkpoint_path.resolve())
+    transfer_cfg["fine_tuning_epochs"] = int(config["training"]["max_epochs"])
+    print(f"Initialized model weights from: {checkpoint_path}")
+    return checkpoint_path.resolve()
 
 
 def _default_checkpoint_name(config: dict) -> str:
@@ -333,34 +387,9 @@ def _build_dataloaders(config: dict) -> tuple[torch.utils.data.DataLoader, torch
 def train_controller(
     config_path: Path,
     project_root: Path,
-    overrides: dict | None = None,
 ) -> Path:
     config = load_yaml(config_path)
-    overrides = overrides or {}
-    if overrides.get("model"):
-        config["model"]["type"] = overrides["model"]
-        if overrides["model"] == "mlp":
-            config["conv_block"]["value"] = False
-            config["mlp_block"]["value"] = False
-            config["sequencing"]["value"] = False
-            config["model"]["activation"] = "relu"
-            config["dataset"]["dt_input"] = False
-            config["dataset"]["input_labels"] = [label for label in config["dataset"]["input_labels"] if label != "dt"]
-            config["dataloader"]["batch_size"] = 256
-    if overrides.get("dt_input") is not None:
-        labels = config["dataset"]["input_labels"]
-        labels = [label for label in labels if label != "dt"]
-        if overrides["dt_input"]:
-            labels.append("dt")
-        config["dataset"]["input_labels"] = labels
-        config["dataset"]["dt_input"] = overrides["dt_input"]
-    if overrides.get("experiment_id"):
-        config["experiment_id"] = overrides["experiment_id"]
-    if overrides.get("dataset_fraction") is not None:
-        config.setdefault("sample_efficiency", {})["enabled"] = True
-        config["sample_efficiency"]["fraction"] = float(overrides["dataset_fraction"])
-    if overrides.get("subset_seed") is not None:
-        config.setdefault("sample_efficiency", {})["seed"] = int(overrides["subset_seed"])
+    _apply_frontend_config(config)
     config = _validate_config(config, project_root)
     config = _prepare_training_ablation(config)
     _set_seed(int(config.get("training", {}).get("seed", 42)))
@@ -380,6 +409,7 @@ def train_controller(
     network = build_controller_network(config, input_dim, output_dim)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = Lightning_Model(network, config).to(device)
+    _initialize_from_checkpoint(model, config, project_root)
 
     checkpoint_dir = ensure_dir(project_root / "checkpoints")
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -450,7 +480,7 @@ def train_controller(
         "dt_input": config["dataset"].get("dt_input"),
         "with_delay": config["dataset"].get("with_delay", False),
         "delay_steps": config["dataset"].get("delay_steps", 0),
-        "frontend": "conv" if config.get("conv_block", {}).get("value") else "none",
+        "frontend": _frontend_name(config),
         "observation_configuration": config["dataset"].get("input_labels"),
         "training_steps_or_epochs": config["training"].get("max_epochs"),
         "training_wall_seconds": training_wall_seconds,
@@ -465,43 +495,10 @@ def train_controller(
     return best_ckpt
 
 
-def parse_args(cli_args: Iterable[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train controller from YAML config.")
-    default_root = Path(__file__).resolve().parent
-    parser.add_argument("--config", type=Path, default=default_root / "train_config.yaml")
-    parser.add_argument("--project-root", type=Path, default=default_root)
-    parser.add_argument("--validate-only", action="store_true", help="Validate config and dataset metadata only.")
-    parser.add_argument("--model", choices=["mlp", "simplernn", "gru", "lstm", "ctrnn", "cfc", "ltc", "ncp"], help="Override model.type.")
-    parser.add_argument("--dt-input", choices=["yes", "no"], help="Include dt as CfC/LTC timespan input.")
-    parser.add_argument("--dataset-fraction", type=float, help="Select a deterministic fraction of complete training trajectories.")
-    parser.add_argument("--subset-seed", type=int, help="Seed for complete-trajectory sample-efficiency selection.")
-    parser.add_argument("--experiment-id", help="Unique run identifier (a UTC suffix is used by default).")
-    return parser.parse_args(cli_args)
-
-
-def main(cli_args: Iterable[str] | None = None) -> Path:
-    args = parse_args(cli_args)
-    overrides = {
-        "model": args.model,
-        "dt_input": None if args.dt_input is None else args.dt_input == "yes",
-        "experiment_id": args.experiment_id,
-        "dataset_fraction": args.dataset_fraction,
-        "subset_seed": args.subset_seed,
-    }
-    if args.validate_only:
-        # Validation shares the same override path as training but stops before
-        # allocating the full trajectory arrays.
-        config = load_yaml(args.config)
-        if overrides["dt_input"] is not None:
-            labels = [label for label in config["dataset"]["input_labels"] if label != "dt"]
-            if overrides["dt_input"]:
-                labels.append("dt")
-            config["dataset"]["input_labels"] = labels
-            config["dataset"]["dt_input"] = overrides["dt_input"]
-        config = _validate_config(config, args.project_root.resolve())
-        print(json.dumps(config["dataset_metadata"], indent=2, sort_keys=True))
-        return args.config
-    return train_controller(args.config, args.project_root.resolve(), overrides=overrides)
+def main() -> Path:
+    project_root = Path(__file__).resolve().parent
+    config_path = project_root / "train_config.yaml"
+    return train_controller(config_path, project_root)
 
 
 if __name__ == "__main__":

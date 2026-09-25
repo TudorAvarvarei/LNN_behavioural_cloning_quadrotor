@@ -241,7 +241,14 @@ def plot_event_windows_csv(csv_path: Path, output_dir: Path) -> list[Path]:
     rows = read_csv(csv_path)
     output_dir.mkdir(parents=True, exist_ok=True)
     events = sorted({row["event"] for row in rows})
-    signals = ("position_error", "velocity_magnitude", "angular_rate_magnitude", "hidden_norm", "action_norm")
+    internal_signals = sorted({
+        key for row in rows for key in row
+        if key.startswith("internal_") and key.endswith("_mean")
+    })
+    signals = (
+        "position_error", "velocity_magnitude", "angular_rate_magnitude",
+        "hidden_displacement", "action_norm", "action_delta_norm", *internal_signals,
+    )
     plt = _matplotlib()
     outputs = []
     for event in events:
@@ -254,7 +261,11 @@ def plot_event_windows_csv(csv_path: Path, output_dir: Path) -> list[Path]:
             episode_rows.sort(key=lambda row: float(row["relative_time"]))
             times = [float(row["relative_time"]) for row in episode_rows]
             for axis, signal in zip(axes, signals):
-                axis.plot(times, [float(row[signal]) for row in episode_rows], alpha=0.35)
+                axis.plot(
+                    times,
+                    [float(row[signal]) if row.get(signal) not in {None, ""} else np.nan for row in episode_rows],
+                    alpha=0.35,
+                )
         for axis, signal in zip(axes, signals):
             axis.axvline(0.0, linestyle="--", color="black", alpha=0.5)
             axis.set_ylabel(signal)
@@ -267,3 +278,28 @@ def plot_event_windows_csv(csv_path: Path, output_dir: Path) -> list[Path]:
         plt.close(figure)
         outputs.append(path)
     return outputs
+
+
+def plot_latent_drift(npz_path: Path, output_path: Path) -> Path:
+    """Plot episode-mean paired hidden drift for bias and noise conditions."""
+
+    plt = _matplotlib()
+    figure, axis = plt.subplots(figsize=(7, 4))
+    with np.load(npz_path, allow_pickle=False) as data:
+        for condition in ("bias", "noise"):
+            steps = data[f"{condition}_step"]
+            drift = data[f"{condition}_hidden_drift"]
+            unique_steps = np.unique(steps)
+            means = np.asarray([np.mean(drift[steps == step]) for step in unique_steps])
+            stds = np.asarray([np.std(drift[steps == step]) for step in unique_steps])
+            times = np.asarray([np.mean(data[f"{condition}_time"][steps == step]) for step in unique_steps])
+            axis.plot(times, means, label=condition)
+            axis.fill_between(times, means - stds, means + stds, alpha=0.2)
+    axis.set(xlabel="episode time [s]", ylabel="paired hidden drift", title="Bias vs zero-mean-noise latent drift")
+    axis.grid(True, alpha=0.3)
+    axis.legend()
+    figure.tight_layout()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
+    return output_path

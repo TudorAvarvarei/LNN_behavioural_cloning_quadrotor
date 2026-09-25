@@ -7,3 +7,12 @@ experiments/
 results/
 tests/
 runs/
+*.sh
+envs/
+legacy_ppo/
+logs/
+*.txt
+scripts/
+uyils/dynamics_models/
+bc_policy.py
+drone_ppo_bebop2.py

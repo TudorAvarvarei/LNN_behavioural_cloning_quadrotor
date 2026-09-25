@@ -108,6 +108,22 @@ Supported values:
 - `lstm`
 - `mlp`
 
+### BC CTRNN timing
+
+For `model.type: ctrnn`, `model.time_constant` sets the fixed neural leak time
+constant in seconds (default `0.1`). `model.default_dt` supplies elapsed seconds
+when the dataset has no `dt` channel (default `0.01`). With a `dt` channel, each
+step uses its recorded elapsed time. The BC data loader stores that channel at
+half scale for earlier liquid-model experiments; the CTRNN wrapper restores
+seconds before its update. The controller carries its underlying
+voltage state between steps and computes firing rates with a sigmoid. Its update
+uses `alpha = 1 - exp(-dt / time_constant)` for the leaky state.
+
+CTRNN checkpoints trained with the older implementation must be retrained: that
+implementation reset the voltage on each model call and ignored `dt`. New
+checkpoints include a dynamics-version buffer, so loading an old checkpoint
+fails rather than silently evaluating it under different dynamics.
+
 ### CfC-specific options
 
 When `model.type: cfc`, the following are used:
@@ -176,6 +192,7 @@ This controls the hidden width for recurrent backbones.
 To use a plain non-recurrent controller:
 
 ```yaml
+frontend: none
 model:
   type: mlp
   hidden_layers: [128, 128]
@@ -191,16 +208,16 @@ This follows the same train/test/simulator path as the recurrent models.
 Use:
 
 ```yaml
+frontend: conv
 conv_block:
-  value: true
   output_dim: 256
 ```
 
-This requires sequencing:
+The training script enables sequencing automatically. Only its window length is
+configured explicitly:
 
 ```yaml
 sequencing:
-  value: true
   seq_len: 1
 ```
 
@@ -209,12 +226,52 @@ sequencing:
 Use:
 
 ```yaml
+frontend: mlp
 mlp_block:
-  value: true
-  no_layers: [64, 128, 256]
+  no_layers: [128, 256, 488, 256]
 ```
 
 This inserts an MLP feature extractor before the recurrent core.
+
+For matched recurrent-core comparisons, select the frontend in
+`train_config.yaml`:
+
+```yaml
+experiment_id: cfc_mlp_frontend
+frontend: mlp  # conv | mlp | none
+
+mlp_block:
+  no_layers: [128, 256, 488, 256]
+```
+
+`frontend: mlp` and `frontend: none` disable sliding-window construction;
+the recurrent core still processes the full trajectory one step at a time.
+For the base CfC configuration, the four MLP layers `128,256,488,256` give
+approximately 361.9k trainable parameters versus 362.8k for the convolutional
+frontend, making the frontend comparison closely matched in capacity.
+
+## Transfer initialization
+
+Initialize an architecture-compatible target model by setting the transfer,
+sample-efficiency, and experiment fields in `train_config.yaml`. Only model
+weights are transferred; the optimizer is new and target inputs retain the
+target dataset's normalization:
+
+```yaml
+experiment_id: cfc_bebop1_to_bebop2_frac10
+frontend: conv
+sample_efficiency:
+  enabled: true
+  fraction: 0.10
+  seed: 42
+transfer:
+  initialization_checkpoint: checkpoints/conv_cfc_default_n64_bebop1_baseline_2.ckpt
+```
+
+Loading is strict: incompatible parameter names or shapes stop training instead
+of silently leaving layers randomly initialized. The resolved source path and
+fine-tuning epoch count are stored in the exported config and experiment log.
+After editing the YAML, start every training run with `python3 train.py`.
 
 ## Automated Ablation Testing
 

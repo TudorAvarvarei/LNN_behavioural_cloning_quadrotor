@@ -40,6 +40,20 @@ def _deterministic_action(policy, observation, recurrent_state=None, episode_sta
     return torch.clamp(action, min=low, max=high), next_state
 
 
+def _autograd_recurrent_backend():
+    """Keep policies in eval mode while making cuDNN recurrent backward legal.
+
+    cuDNN's RNN/LSTM backward path rejects tensors produced while the module is
+    in evaluation mode. Sensitivity analysis must keep evaluation semantics, so
+    use PyTorch's native recurrent kernels for both the differentiable forward
+    pass and its backward pass instead of switching the policy to train mode.
+    """
+
+    import torch
+
+    return torch.backends.cudnn.flags(enabled=False)
+
+
 def instantaneous_sensitivity(
     result_dir: str | Path,
     checkpoint: str | Path | None = None,
@@ -92,21 +106,22 @@ def instantaneous_sensitivity(
     policy = model.policy
     policy.set_training_mode(False)
     matrices = []
-    for index in selected:
-        observation = torch.as_tensor(
-            steps["policy_observation"][index:index + 1], dtype=torch.float32, device=policy.device
-        ).detach().clone().requires_grad_(True)
-        incoming_hidden = None
-        if hasattr(policy, "lstm_actor"):
-            same_episode = index > 0 and steps["episode_id"][index - 1] == steps["episode_id"][index]
-            previous = steps["hidden_state"][index - 1] if same_episode and steps["hidden_state"].shape[1] else None
-            incoming_hidden = _recurrent_state_tensors(policy, previous, observation)
-        action, _ = _deterministic_action(policy, observation, incoming_hidden)
-        rows = []
-        for action_index in range(action.shape[1]):
-            gradient = torch.autograd.grad(action[0, action_index], observation, retain_graph=True)[0]
-            rows.append(gradient[0].detach().cpu().numpy())
-        matrices.append(np.asarray(rows))
+    with _autograd_recurrent_backend():
+        for index in selected:
+            observation = torch.as_tensor(
+                steps["policy_observation"][index:index + 1], dtype=torch.float32, device=policy.device
+            ).detach().clone().requires_grad_(True)
+            incoming_hidden = None
+            if hasattr(policy, "lstm_actor"):
+                same_episode = index > 0 and steps["episode_id"][index - 1] == steps["episode_id"][index]
+                previous = steps["hidden_state"][index - 1] if same_episode and steps["hidden_state"].shape[1] else None
+                incoming_hidden = _recurrent_state_tensors(policy, previous, observation)
+            action, _ = _deterministic_action(policy, observation, incoming_hidden)
+            rows = []
+            for action_index in range(action.shape[1]):
+                gradient = torch.autograd.grad(action[0, action_index], observation, retain_graph=True)[0]
+                rows.append(gradient[0].detach().cpu().numpy())
+            matrices.append(np.asarray(rows))
     matrices_array = np.asarray(matrices)
     matrix = np.mean(np.abs(matrices_array), axis=0)
     mean_jacobian = np.mean(matrices_array, axis=0)
@@ -167,30 +182,31 @@ def history_saliency(
         raise ValueError("No episode is long enough for the requested history.")
     selected = np.asarray(candidate_ends)[np.linspace(0, len(candidate_ends) - 1, min(samples, len(candidate_ends)), dtype=int)]
     saliencies = []
-    for end in selected:
-        start = int(end - history + 1)
-        observations = [
-            torch.as_tensor(steps["policy_observation"][idx:idx + 1], dtype=torch.float32, device=policy.device)
-            .detach().clone().requires_grad_(True)
-            for idx in range(start, int(end) + 1)
-        ]
-        preceding_same_episode = start > 0 and episodes[start - 1] == episodes[start]
-        previous_hidden = steps["hidden_state"][start - 1] if preceding_same_episode and steps["hidden_state"].shape[1] else None
-        state = _recurrent_state_tensors(policy, previous_hidden, observations[0])
-        action = None
-        for offset, observation in enumerate(observations):
-            episode_start = torch.as_tensor(
-                [float(offset == 0 and not preceding_same_episode)], device=policy.device, dtype=observation.dtype
-            )
-            action, state = _deterministic_action(policy, observation, state, episode_start)
-        per_action = []
-        for action_index in range(action.shape[1]):
-            gradients = torch.autograd.grad(
-                action[0, action_index], observations, retain_graph=action_index + 1 < action.shape[1], allow_unused=False
-            )
-            per_action.append(np.asarray([gradient[0].detach().cpu().numpy() for gradient in gradients]))
-        # (action, chronological time, observation) -> lag 0 first
-        saliencies.append(np.abs(np.asarray(per_action))[:, ::-1, :])
+    with _autograd_recurrent_backend():
+        for end in selected:
+            start = int(end - history + 1)
+            observations = [
+                torch.as_tensor(steps["policy_observation"][idx:idx + 1], dtype=torch.float32, device=policy.device)
+                .detach().clone().requires_grad_(True)
+                for idx in range(start, int(end) + 1)
+            ]
+            preceding_same_episode = start > 0 and episodes[start - 1] == episodes[start]
+            previous_hidden = steps["hidden_state"][start - 1] if preceding_same_episode and steps["hidden_state"].shape[1] else None
+            state = _recurrent_state_tensors(policy, previous_hidden, observations[0])
+            action = None
+            for offset, observation in enumerate(observations):
+                episode_start = torch.as_tensor(
+                    [float(offset == 0 and not preceding_same_episode)], device=policy.device, dtype=observation.dtype
+                )
+                action, state = _deterministic_action(policy, observation, state, episode_start)
+            per_action = []
+            for action_index in range(action.shape[1]):
+                gradients = torch.autograd.grad(
+                    action[0, action_index], observations, retain_graph=action_index + 1 < action.shape[1], allow_unused=False
+                )
+                per_action.append(np.asarray([gradient[0].detach().cpu().numpy() for gradient in gradients]))
+            # (action, chronological time, observation) -> lag 0 first
+            saliencies.append(np.abs(np.asarray(per_action))[:, ::-1, :])
     mean_by_action = np.mean(np.asarray(saliencies), axis=0)
     matrix = np.mean(mean_by_action, axis=0)
     lag_strength = np.sum(matrix, axis=1)

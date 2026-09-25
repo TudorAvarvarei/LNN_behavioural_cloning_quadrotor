@@ -99,7 +99,18 @@ def main() -> None:
     checkpoint = args.checkpoint or metadata.get("checkpoint_path")
     config_argument = args.config or metadata.get("config_path")
     model, config, _, _ = load_model_bundle(checkpoint, args.project_root.resolve(), device, config_path=config_argument)
-    if metadata["simulator"]["integration_method"].lower() in {"adams-bashforth", "adams-moulton"}:
+    simulator = metadata["simulator"]
+    robustness = metadata.get("robustness", {})
+    if int(simulator.get("actuator_delay_steps", 0)) > 0:
+        raise SystemExit("Local stability for delayed rollouts requires the command FIFO in the augmented state and is not yet supported.")
+    if float(simulator.get("dynamics_randomization_factor", 0.0)) > 0:
+        raise SystemExit("Local stability for randomized rollouts requires the saved episode-specific derivative and is not yet supported.")
+    if robustness.get("blank_observation_features"):
+        raise SystemExit("Local stability for permanently blanked observations is not yet supported by the augmented map.")
+    integration_dt = simulator.get("integration_dt")
+    if integration_dt is not None and float(integration_dt) < float(simulator["control_dt"]):
+        raise SystemExit("Local stability for physics-substepped rollouts is not yet supported by the augmented map.")
+    if simulator["integration_method"].lower() in {"adams-bashforth", "adams-moulton"}:
         raise SystemExit("Local Jacobian is unsupported for Adams rollouts because steps.npz does not contain the previous derivative needed for a Markov augmented state.")
     row = int(indices[-1])
     hidden_sizes = [int(value) for value in metadata.get("hidden_component_sizes", [])]
@@ -116,12 +127,12 @@ def main() -> None:
         model=model, config=config, device=device, normalization_dataset_path=norm_path,
         hidden_component_sizes=hidden_sizes,
         sequence_length=steps["model_input"][row].shape[0],
-        integration_method=metadata["simulator"]["integration_method"],
-        implicit_iterations=int(metadata["simulator"].get("implicit_iterations", 1)),
+        integration_method=simulator["integration_method"],
+        implicit_iterations=int(simulator.get("implicit_iterations", 1)),
         actual_dt=float(steps["dt"][row]),
         model_dt=(
-            float(steps["dt"][row]) if metadata["simulator"].get("model_timespan_mode") == "matched"
-            else float(metadata["simulator"].get("nominal_model_dt") or metadata["simulator"]["nominal_dt"])
+            float(steps["dt"][row]) if simulator.get("model_timespan_mode") == "matched"
+            else float(simulator.get("nominal_model_dt") or simulator["nominal_dt"])
         ),
     )
     function = lambda value: closed_loop_augmented_map(value, context)

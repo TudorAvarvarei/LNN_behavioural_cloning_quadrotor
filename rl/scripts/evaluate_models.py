@@ -9,7 +9,7 @@ from ..analysis.efficiency import benchmark_inference
 from ..analysis.io import flatten_summary_means, read_json, write_json
 from ..analysis.linear_probe import compare_partial_observability
 from ..analysis.plotting import plot_failure_breakdown, plot_latency_comparison, plot_metric_comparison
-from ..analysis.rollout import RolloutConfig, collect_rollouts
+from ..analysis.rollout import PolicyObservationPerturbation, RolloutConfig, collect_rollouts
 from ..analysis.statistics import aggregate_training_seeds
 from ._common import add_environment_arguments, add_model_arguments, add_rollout_arguments, environment_overrides
 
@@ -61,6 +61,13 @@ def main() -> None:
                 checkpoint=checkpoint, output_dir=str(result_output), architecture=args.architecture,
                 label=label, episodes=args.episodes, seed=args.seed, device=args.device,
                 record_recurrent=args.record_recurrent, record_internals=args.record_internals,
+                memory_reset_interval=args.memory_reset_interval,
+                freeze_liquid_from_result=args.freeze_liquid_from_result,
+                policy_observation_perturbation=PolicyObservationPerturbation(
+                    bias=args.policy_observation_bias,
+                    noise_std=args.policy_observation_noise_std,
+                    indices=tuple(args.policy_observation_indices),
+                ),
                 env_overrides=environment_overrides(args),
             ))
             plot_failure_breakdown(result, result / "figures" / "failure_breakdown.png")

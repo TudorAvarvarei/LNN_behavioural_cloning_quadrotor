@@ -14,13 +14,15 @@ from utils.quadrotor_sim import (
     STATE_LABELS,
     body_to_world_state,
     build_input_vector,
+    configure_dynamics_from_config,
+    configured_dynamics_metadata,
     generate_starting_conditions,
+    get_dynamics_info,
     input_labels_without_time,
     integrate_state,
     make_model_observation,
     normalize_input,
 )
-from utils.normalization_limits import TAU
 
 from .io import software_metadata, write_result_bundle
 from .metrics import (
@@ -47,12 +49,19 @@ EVENT_BITS = {
     "perturbation_recovery": 128,
     "dropout_recovery": 256,
     "failure_onset": 512,
+    "memory_reset": 1024,
 }
 
 
 @dataclass(frozen=True)
 class ObservationNoise:
     std: float = 0.0
+    features: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ObservationBias:
+    value: float = 0.0
     features: tuple[str, ...] = ()
 
 
@@ -78,17 +87,25 @@ class HoverPerturbation:
 @dataclass(frozen=True)
 class RolloutOptions:
     dt: float = 0.01
+    integration_dt: float | None = None
     duration: float = 4.0
     integration_method: str = "rk4"
     implicit_iterations: int = 1
     model_timespan_mode: str = "matched"  # matched | nominal
     nominal_model_dt: float | None = None
     timing_jitter_std: float = 0.0
+    actuator_delay_steps: int = 0
+    blank_observation_features: tuple[str, ...] = ()
+    dynamics_randomization_factor: float = 0.0
+    randomize_aerodynamic_coefficients: bool = True
+    memory_reset_interval: int = 0
+    observation_bias: ObservationBias = field(default_factory=ObservationBias)
     observation_noise: ObservationNoise = field(default_factory=ObservationNoise)
     observation_dropout: ObservationDropout | None = None
     perturbation: HoverPerturbation | None = None
     record_hidden: bool = False
     record_internal: bool = False
+    liquid_freeze: dict[str, Any] | None = None
 
 
 @dataclass
@@ -96,6 +113,7 @@ class RolloutResult:
     states_body: np.ndarray
     states_world: np.ndarray
     actions: np.ndarray
+    commanded_actions: np.ndarray
     state_times: np.ndarray
     step_times: np.ndarray
     step_dt: np.ndarray
@@ -110,6 +128,7 @@ class RolloutResult:
     internal_definitions: dict[str, str]
     perturbation_index: int | None
     dropout_interval: tuple[float, float] | None
+    dynamics_parameters: dict[str, float]
     numerical_failure: bool
 
 
@@ -174,6 +193,77 @@ def _pad_optional_vectors(records: list[dict[str, np.ndarray]]) -> dict[str, np.
     return result
 
 
+def _episode_dynamics(options: RolloutOptions, seed: int):
+    """Return an optional randomized derivative and reproducibility metadata."""
+    factor = float(options.dynamics_randomization_factor)
+    info = get_dynamics_info()
+    if factor == 0.0:
+        return None, {}, float(info.omega_min), float(info.omega_max)
+    if not 0.0 <= factor < 1.0:
+        raise ValueError("dynamics_randomization_factor must be in [0, 1).")
+    if info.name != "quadrotor_sim_matlab":
+        raise ValueError("Dynamics randomization is currently supported only for the corrected Bebop 2 model.")
+    try:
+        from rl.utils.dynamics_models import quadrotor_sim_matlab_randomized as randomized
+    except ImportError:
+        from ..rl.utils.dynamics_models import quadrotor_sim_matlab_randomized as randomized
+
+    parameters = randomized.sample_randomized_parameters(
+        factor,
+        rng=np.random.default_rng(seed),
+        randomize_aerodynamic_coefficients=options.randomize_aerodynamic_coefficients,
+    )
+    rotor_yaw_sign = configured_dynamics_metadata().get("rotor_yaw_sign")
+    rotor_yaw_sign = 1.0 if rotor_yaw_sign is None else float(rotor_yaw_sign)
+    derivative = lambda state, action: randomized.dynamics(
+        state, action, parameters=parameters, rotor_yaw_sign=rotor_yaw_sign
+    )
+    metadata = {
+        "parameter_sample_seed": int(seed),
+        "mass": float(parameters.mass),
+        "Ixx": float(parameters.ixx),
+        "Iyy": float(parameters.iyy),
+        "Izz": float(parameters.izz),
+        "tau": float(parameters.tau),
+        "rho": float(parameters.rho),
+        "rotor_radius": float(parameters.rotor_radius),
+        "arm_x": float(parameters.arm_x),
+        "arm_y": float(parameters.arm_y),
+        "omega_min": float(parameters.omega_min),
+        "omega_max": float(parameters.omega_max),
+    }
+    return derivative, metadata, float(parameters.omega_min), float(parameters.omega_max)
+
+
+def _integrate_control_interval(
+    state: np.ndarray,
+    action: np.ndarray,
+    control_dt: float,
+    options: RolloutOptions,
+    prev_derivative: np.ndarray | None,
+    derivative_fn,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Hold one controller command over one or more physics substeps."""
+    requested = options.integration_dt or control_dt
+    if requested <= 0:
+        raise ValueError("integration_dt must be positive when provided.")
+    substeps = max(1, int(np.ceil(control_dt / requested)))
+    substep_dt = control_dt / substeps
+    next_state = state
+    derivative = prev_derivative
+    for _ in range(substeps):
+        next_state, derivative = integrate_state(
+            options.integration_method,
+            next_state,
+            action,
+            substep_dt,
+            prev_deriv=derivative,
+            implicit_iters=options.implicit_iterations,
+            derivative_fn=derivative_fn,
+        )
+    return next_state, derivative
+
+
 def collect_rollout(
     model: torch.nn.Module,
     config: dict[str, Any],
@@ -188,6 +278,10 @@ def collect_rollout(
     """Collect one rollout using the project's dynamics/integrator/model path."""
     if options.dt <= 0 or options.duration <= 0:
         raise ValueError("Rollout dt and duration must be positive.")
+    if options.actuator_delay_steps < 0:
+        raise ValueError("actuator_delay_steps cannot be negative.")
+    if options.memory_reset_interval < 0:
+        raise ValueError("memory_reset_interval cannot be negative.")
     if options.model_timespan_mode not in {"matched", "nominal"}:
         raise ValueError("model_timespan_mode must be 'matched' or 'nominal'.")
     rng = np.random.default_rng(seed)
@@ -198,9 +292,8 @@ def collect_rollout(
     seq_len = int(config.get("sequencing", {}).get("seq_len", 1))
     sequence_length = max(1, seq_len)
     state = np.asarray(initial_state, dtype=np.float64).copy()
+    derivative_fn, dynamics_parameters, omega_min, omega_max = _episode_dynamics(options, seed)
     raw_initial = build_input_vector(state, base_labels)
-    norm_initial = normalize_input(raw_initial, base_labels, normalization_dataset_path)
-    window = np.repeat(norm_initial[None, :], sequence_length, axis=0)
     hidden = None
     hidden_sizes: list[int] = []
     prev_derivative = None
@@ -208,6 +301,7 @@ def collect_rollout(
     states_body = [state.copy()]
     state_times = [0.0]
     actions: list[np.ndarray] = []
+    commanded_actions: list[np.ndarray] = []
     step_times: list[float] = []
     step_dt: list[float] = []
     observations: list[np.ndarray] = []
@@ -229,10 +323,23 @@ def collect_rollout(
     dropout_restored = False
     numerical_failure = False
     noise_indices = _feature_indices(expanded_labels, options.observation_noise.features) if options.observation_noise.features else np.arange(len(expanded_labels))
+    bias_indices = _feature_indices(expanded_labels, options.observation_bias.features) if options.observation_bias.features else np.arange(len(expanded_labels))
+    blank_indices = (
+        _feature_indices(expanded_labels, options.blank_observation_features)
+        if options.blank_observation_features else np.empty(0, dtype=np.int64)
+    )
+    if options.observation_bias.value != 0.0 and bias_indices.size:
+        raw_initial[bias_indices] += options.observation_bias.value
+    if blank_indices.size:
+        raw_initial[blank_indices] = 0.0
+    norm_initial = normalize_input(raw_initial, base_labels, normalization_dataset_path)
+    window = np.repeat(norm_initial[None, :], sequence_length, axis=0)
     dropout_indices = (
         _feature_indices(expanded_labels, options.observation_dropout.features)
         if options.observation_dropout and options.observation_dropout.features else np.empty(0, dtype=np.int64)
     )
+    initial_action = np.clip((state[15:19] - omega_min) / (omega_max - omega_min), 0.0, 1.0)
+    action_queue = [initial_action.copy() for _ in range(options.actuator_delay_steps)]
 
     while state_times[-1] < options.duration - 1e-12:
         now = state_times[-1]
@@ -284,8 +391,12 @@ def collect_rollout(
             code |= EVENT_BITS["dropout_restoration"]
 
         raw_observation = build_input_vector(state, base_labels)
+        if options.observation_bias.value != 0.0 and bias_indices.size:
+            raw_observation[bias_indices] += options.observation_bias.value
         if options.observation_noise.std > 0 and noise_indices.size:
             raw_observation[noise_indices] += rng.normal(0.0, options.observation_noise.std, size=len(noise_indices))
+        if blank_indices.size:
+            raw_observation[blank_indices] = 0.0
         dropout_active = dropout_started_at is not None and now < float(dropout_ends_at)
         if dropout_active:
             if dropout.mode == "zero":
@@ -309,6 +420,10 @@ def collect_rollout(
         if getattr(model, "with_time", False):
             timespan = torch.tensor(model_dt, dtype=torch.float32, device=device).reshape(1, 1, 1)
 
+        if options.memory_reset_interval and actions and len(actions) % options.memory_reset_interval == 0:
+            hidden = None
+            code |= EVENT_BITS["memory_reset"]
+
         if options.record_internal:
             quantities, definitions = extract_temporal_quantities(model, input_tensor, hidden, timespan)
             internal_records.append(quantities)
@@ -317,7 +432,12 @@ def collect_rollout(
             internal_records.append({})
         with torch.inference_mode():
             prediction, next_hidden = model_output_and_hidden(model(input_tensor, hx=hidden, timespans=timespan))
-        action = torch.clamp(prediction, min=0.0, max=1.0).reshape(-1, prediction.shape[-1])[-1].cpu().numpy()
+        commanded_action = torch.clamp(prediction, min=0.0, max=1.0).reshape(-1, prediction.shape[-1])[-1].cpu().numpy()
+        if action_queue:
+            action = action_queue.pop(0)
+            action_queue.append(commanded_action.copy())
+        else:
+            action = commanded_action
         if options.record_hidden:
             flat_hidden, sizes = flatten_hidden(next_hidden)
             if not hidden_sizes and sizes:
@@ -328,19 +448,15 @@ def collect_rollout(
         normalized_observations.append(normalized.copy())
         model_inputs.append(window.copy())
         actions.append(action)
+        commanded_actions.append(commanded_action)
         step_times.append(now)
         step_dt.append(actual_dt)
         event_codes.append(code)
         phase_codes.append(2 if settled_announced and not perturb_now else (1 if in_near else 0))
 
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            next_state, prev_derivative = integrate_state(
-                options.integration_method,
-                state,
-                action,
-                actual_dt,
-                prev_deriv=prev_derivative,
-                implicit_iters=options.implicit_iterations,
+            next_state, prev_derivative = _integrate_control_interval(
+                state, action, actual_dt, options, prev_derivative, derivative_fn,
             )
         hidden = next_hidden
         if not np.all(np.isfinite(next_state)):
@@ -353,6 +469,8 @@ def collect_rollout(
         states_body.append(state.copy())
         state_times.append(now + actual_dt)
         next_raw = build_input_vector(state, base_labels)
+        if blank_indices.size:
+            next_raw[blank_indices] = 0.0
         next_normalized = normalize_input(next_raw, base_labels, normalization_dataset_path)
         if sequence_length > 1:
             window = np.concatenate([window[1:], next_normalized[None, :]], axis=0)
@@ -371,6 +489,7 @@ def collect_rollout(
         states_body=states_body_array,
         states_world=states_world,
         actions=np.asarray(actions, dtype=np.float32),
+        commanded_actions=np.asarray(commanded_actions, dtype=np.float32),
         state_times=np.asarray(state_times, dtype=np.float64),
         step_times=np.asarray(step_times, dtype=np.float64),
         step_dt=np.asarray(step_dt, dtype=np.float64),
@@ -385,6 +504,7 @@ def collect_rollout(
         internal_definitions=internal_definitions,
         perturbation_index=perturbation_index,
         dropout_interval=None if dropout_started_at is None else (dropout_started_at, float(dropout_ends_at)),
+        dynamics_parameters=dynamics_parameters,
         numerical_failure=numerical_failure,
     )
 
@@ -463,6 +583,7 @@ def _concatenate_steps(results: list[RolloutResult], rows: list[dict[str, Any]])
         "normalized_observation": np.concatenate([result.normalized_observations for result in results]),
         "model_input": np.concatenate([result.model_inputs for result in results]),
         "action": np.concatenate([result.actions for result in results]),
+        "commanded_action": np.concatenate([result.commanded_actions for result in results]),
         "event_code": np.concatenate([result.event_codes for result in results]),
         "phase_code": np.concatenate([result.phase_codes for result in results]),
         "position_error": np.concatenate([position_error(result.states_world[:-1]) for result in results]),
@@ -523,6 +644,7 @@ def evaluate_closed_loop(
 ) -> tuple[dict[str, Any], dict[str, Any], list[RolloutResult]]:
     if near_target_scale < 1.0:
         raise ValueError("near_target_scale must be at least 1.0.")
+    dynamics_metadata = configure_dynamics_from_config(config, project_root)
     near_criteria = HoverCriteria(
         position_tolerance=near_target_scale * criteria.position_tolerance,
         velocity_tolerance=near_target_scale * criteria.velocity_tolerance,
@@ -575,6 +697,7 @@ def evaluate_closed_loop(
             "initial_roll_pitch_magnitude": float(np.linalg.norm(start[6:8])),
             "initial_angular_rate_magnitude": float(np.linalg.norm(start[9:12])),
         })
+        row.update({f"dynamics_{key}": value for key, value in result.dynamics_parameters.items()})
         rows.append(row)
         results.append(result)
 
@@ -612,15 +735,20 @@ def evaluate_closed_loop(
         "yaw_penalized": False,
         "simulator": {
             "dynamics": "utils.quadrotor_sim.dynamics",
-            "dynamics_model": config.get("dataset_metadata", {}).get("train", {}).get("dynamics_model"),
-            "actuator_tau": float(TAU),
+            **dynamics_metadata,
             "integration_method": options.integration_method,
+            "integration_dt": options.integration_dt,
             "implicit_iterations": options.implicit_iterations,
             "nominal_dt": options.dt,
+            "control_dt": options.dt,
             "duration": options.duration,
             "model_timespan_mode": options.model_timespan_mode,
             "nominal_model_dt": options.nominal_model_dt,
             "timing_jitter_std": options.timing_jitter_std,
+            "actuator_delay_steps": options.actuator_delay_steps,
+            "actuator_delay_seconds_nominal": options.actuator_delay_steps * options.dt,
+            "dynamics_randomization_factor": options.dynamics_randomization_factor,
+            "randomize_aerodynamic_coefficients": options.randomize_aerodynamic_coefficients,
         },
         "initial_conditions": {
             **input_distribution,
@@ -630,11 +758,16 @@ def evaluate_closed_loop(
             "angular_rate_scale": angular_rate_scale,
         },
         "robustness": {
+            "memory_reset_interval": options.memory_reset_interval,
+            "memory_reset_scope": "recurrent state only; explicit model input windows are retained",
+            "observation_bias": asdict(options.observation_bias),
             "observation_noise": asdict(options.observation_noise),
             "observation_dropout": None if options.observation_dropout is None else asdict(options.observation_dropout),
+            "blank_observation_features": list(options.blank_observation_features),
             "perturbation": None if options.perturbation is None else asdict(options.perturbation),
+            "liquid_freeze": options.liquid_freeze,
         },
-        "action_coordinates": "dimensionless motor command fraction clipped to [0,1] before actuator dynamics",
+        "action_coordinates": "applied dimensionless motor command fraction clipped to [0,1] before actuator dynamics; commanded_action is stored separately",
         "mec_definition": "sum of all applied motor command fractions multiplied by per-step dt; retained alongside RMS effort",
         "record_hidden": options.record_hidden,
         "hidden_component_sizes": results[0].hidden_component_sizes if results else [],

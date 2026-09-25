@@ -22,8 +22,9 @@ def discover_checkpoints(reference: str | Path) -> list[Path]:
 
         base = re.sub(r"_\d+_steps$", "", base)
     candidates = sorted(reference.parent.glob(f"{base}_*_steps.zip"), key=lambda path: checkpoint_step(path) or -1)
-    if reference.exists() and recover_checkpoint_step(reference) is not None and reference not in candidates:
-        candidates.append(reference)
+    final = reference.parent / f"{base}.zip"
+    if final.exists() and recover_checkpoint_step(final) is not None:
+        candidates.append(final)
     return sorted(set(candidates), key=lambda path: recover_checkpoint_step(path) or -1)
 
 
@@ -43,16 +44,34 @@ def evaluate_learning_curve(
     rows = []
     missing_steps = []
     for checkpoint in checkpoints:
+        checkpoint = Path(checkpoint).resolve()
         step = recover_checkpoint_step(checkpoint)
         if step is None:
             missing_steps.append(str(checkpoint))
             continue
-        result_dir = output / f"checkpoint_{step}"
-        collect_rollouts(RolloutConfig(
-            checkpoint=str(checkpoint), output_dir=str(result_dir), architecture=architecture,
-            label=f"learning_curve_step_{step}", episodes=episodes, seed=seed, device=device,
-            env_overrides=dict(env_overrides or {}),
-        ))
+        # The final SB3 archive and the numbered endpoint can have the same
+        # training step but different weights. Keep both evaluations intact.
+        suffix = "_final" if checkpoint_step(checkpoint) is None else ""
+        result_dir = output / f"checkpoint_{step}{suffix}"
+        reusable = False
+        if (result_dir / "metadata.json").is_file() and (result_dir / "summary.json").is_file():
+            try:
+                metadata = read_json(result_dir / "metadata.json")
+                reusable = (
+                    Path(str(metadata.get("checkpoint_path", ""))).resolve() == checkpoint
+                    and metadata.get("number_of_episodes") == episodes
+                    and metadata.get("evaluation_seed") == seed
+                )
+            except (OSError, ValueError):
+                reusable = False
+        if reusable:
+            print(f"SKIP existing learning result for {checkpoint.name}", flush=True)
+        else:
+            collect_rollouts(RolloutConfig(
+                checkpoint=str(checkpoint), output_dir=str(result_dir), architecture=architecture,
+                label=f"learning_curve_step_{step}", episodes=episodes, seed=seed, device=device,
+                env_overrides=dict(env_overrides or {}),
+            ))
         summary = read_json(result_dir / "summary.json")
         means = flatten_summary_means(summary)
         rows.append({"environment_steps": step, "checkpoint": str(Path(checkpoint).resolve()), **means})

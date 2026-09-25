@@ -104,17 +104,24 @@ def recurrent_hidden_jacobian(model, observation: np.ndarray, hidden: np.ndarray
     base = torch.zeros(size, dtype=features.dtype, device=features.device) if hidden is None else torch.as_tensor(hidden, dtype=features.dtype, device=features.device)
 
     def transition(value):
-        state = value.reshape(1, -1)
-        if recurrent.__class__.__name__ in {"CfC", "LTC"}:
-            timespan = torch.as_tensor(float(getattr(recurrent, "cfc_timespan", 1.0)), device=value.device, dtype=value.dtype).reshape(1, 1, 1)
-            _, next_hidden = recurrent(features.unsqueeze(1), state, timespans=timespan)
-        else:
-            _, next_hidden = recurrent(features.unsqueeze(1), state.unsqueeze(0))
-            if isinstance(next_hidden, tuple):
-                next_hidden = next_hidden[0]
-        return next_hidden.reshape(-1)
+        # Dispatch through the policy implementation so every architecture uses
+        # the same transition as rollout/training. This also handles CfC without
+        # a timespan and ConvCfC's four-dimensional convolutional input.
+        actor_state = value.reshape(1, 1, -1)
+        recurrent_states = (actor_state, torch.zeros_like(actor_state))
+        episode_starts = torch.zeros(1, dtype=features.dtype, device=features.device)
+        _, next_states = policy._process_sequence(
+            features,
+            recurrent_states,
+            episode_starts,
+            recurrent,
+        )
+        return next_states[0].reshape(-1)
 
-    return torch.autograd.functional.jacobian(transition, base).detach().cpu().numpy()
+    # Preserve evaluation semantics. cuDNN does not support backward through an
+    # RNN/LSTM forward executed in eval mode, whereas the native kernels do.
+    with torch.backends.cudnn.flags(enabled=False):
+        return torch.autograd.functional.jacobian(transition, base).detach().cpu().numpy()
 
 
 def analyze_recurrent_stability(

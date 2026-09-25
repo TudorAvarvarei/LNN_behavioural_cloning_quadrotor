@@ -8,6 +8,7 @@ import json
 import platform
 import re
 import sys
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
@@ -24,7 +25,7 @@ def checkpoint_step(path: str | Path) -> int | None:
 
 
 def recover_checkpoint_step(path: str | Path) -> int | None:
-    """Recover a real step from filename or exact final-checkpoint metadata."""
+    """Recover a real step from filename, training metadata, or an SB3 archive."""
 
     step = checkpoint_step(path)
     if step is not None:
@@ -34,6 +35,15 @@ def recover_checkpoint_step(path: str | Path) -> int | None:
     total = metadata.get("total_timesteps")
     if declared_checkpoint == Path(path).name and isinstance(total, (int, float)):
         return int(total)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            saved = json.loads(archive.read("data"))
+        for key in ("_total_timesteps", "num_timesteps"):
+            value = saved.get(key)
+            if isinstance(value, (int, float)) and value > 0:
+                return int(value)
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        pass
     return None
 
 
@@ -137,6 +147,7 @@ def load_model_and_env(
     """Load with the same algorithm/policy classes used during training."""
 
     from ..drone_ppo_bebop2 import (
+        _checkpoint_custom_objects,
         _synchronize_recurrent_timespan,
         _torch_load_zipfile_compat,
         make_env,
@@ -152,7 +163,7 @@ def load_model_and_env(
             args.cont,
             env=env,
             device=device,
-            custom_objects={"policy_class": policy_class},
+            custom_objects=_checkpoint_custom_objects(args.cont, policy_class, env),
         )
     sync_args = argparse.Namespace(**vars(args))
     if policy_dt is not None:

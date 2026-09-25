@@ -112,7 +112,16 @@ class Lightning_Model(L.LightningModule):
         representation so there is only one place that needs to understand how
         time is packed into the dataset tensors.
         """
-        return split_time_channel(x, self.with_time)
+        features, timespans = split_time_channel(x, self.with_time)
+        if (
+            timespans is not None
+            and str(self.config.get("model", {}).get("type", "")).lower() == "ctrnn"
+            and "dt" in self.config["dataset"]["input_labels"]
+        ):
+            # get_data historically stores dt / 2 for liquid-model experiments.
+            # Restore physical seconds for the CTRNN without changing those data.
+            timespans = timespans * 2.0
+        return features, timespans
 
     def _unwrap_model_output(self, output):
         """

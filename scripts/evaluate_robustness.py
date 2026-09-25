@@ -52,12 +52,17 @@ def main() -> None:
     parser.add_argument("--config")
     parser.add_argument("--project-root", type=Path, default=PROJECT_ROOT)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--mode", choices=["initial_conditions", "observation_noise", "dt", "dropout", "perturbation"], required=True)
-    parser.add_argument("--levels", type=_floats, default=list(DEFAULT_INITIAL_CONDITION_SCALES))
+    parser.add_argument(
+        "--mode",
+        choices=["initial_conditions", "observation_noise", "dt", "integration_dt", "actuator_delay", "dynamics", "external_moment_blanking", "dropout", "perturbation"],
+        required=True,
+    )
+    parser.add_argument("--levels", type=_floats)
     parser.add_argument("--episodes", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dt", type=float, default=0.01)
+    parser.add_argument("--integration-dt", type=float, help="Fixed physics substep for controller-period sweeps.")
     parser.add_argument("--duration", type=float, default=4.0)
     parser.add_argument("--dwell-time", type=float, default=0.5)
     parser.add_argument("--position-tolerance", type=float, default=0.25)
@@ -77,8 +82,22 @@ def main() -> None:
     parser.add_argument("--perturb-attitude", type=_triple, default=(0.0, 0.0, 0.0))
     parser.add_argument("--perturb-rates", type=_triple, default=(0.0, 0.0, 0.0))
     parser.add_argument("--record-hidden", action="store_true")
+    parser.add_argument("--fixed-aerodynamics", action="store_true", help="Randomize rigid-body/actuator parameters but keep aerodynamic coefficients fixed.")
     parser.add_argument("--plot", action="store_true")
     args = parser.parse_args()
+
+    if args.levels is None:
+        args.levels = {
+            "initial_conditions": list(DEFAULT_INITIAL_CONDITION_SCALES),
+            "observation_noise": [0.0, 0.001, 0.003],
+            "dt": [0.005, 0.0075, 0.01, 0.015, 0.02],
+            "integration_dt": [0.01, 0.005, 0.0025, 0.001],
+            "actuator_delay": [0.0, 1.0],
+            "dynamics": [0.0, 0.1, 0.2],
+            "external_moment_blanking": [0.0, 1.0],
+            "dropout": [0.0, 0.1, 0.2, 0.5],
+            "perturbation": [0.0, 0.5, 1.0, 1.5],
+        }[args.mode]
 
     device = torch.device(args.device)
     model, config, checkpoint_path, config_path = load_model_bundle(
@@ -94,12 +113,21 @@ def main() -> None:
         "initial_conditions": "initial_condition_scale",
         "observation_noise": "observation_noise_std",
         "dt": "evaluation_dt",
+        "integration_dt": "integration_dt",
+        "actuator_delay": "actuator_delay_steps",
+        "dynamics": "dynamics_randomization_factor",
+        "external_moment_blanking": "external_moments_blanked",
         "dropout": "dropout_duration",
         "perturbation": "perturbation_scale",
     }[args.mode]
 
     for level in args.levels:
-        options = RolloutOptions(dt=args.dt, duration=args.duration, record_hidden=args.record_hidden)
+        options = RolloutOptions(
+            dt=args.dt,
+            integration_dt=args.integration_dt,
+            duration=args.duration,
+            record_hidden=args.record_hidden,
+        )
         starts = nominal_starts.copy()
         scales = {"position_scale": 1.0, "velocity_scale": 1.0, "attitude_scale": 1.0, "angular_rate_scale": 1.0}
         if args.mode == "initial_conditions":
@@ -113,6 +141,26 @@ def main() -> None:
             options = replace(
                 options, dt=level, model_timespan_mode=args.model_timespan_mode,
                 nominal_model_dt=args.nominal_model_dt or args.dt,
+            )
+        elif args.mode == "integration_dt":
+            options = replace(options, integration_dt=level)
+        elif args.mode == "actuator_delay":
+            delay_steps = int(round(level))
+            if delay_steps < 0 or not np.isclose(level, delay_steps):
+                raise SystemExit("Actuator-delay levels must be non-negative whole numbers of controller steps.")
+            options = replace(options, actuator_delay_steps=delay_steps)
+        elif args.mode == "dynamics":
+            options = replace(
+                options,
+                dynamics_randomization_factor=level,
+                randomize_aerodynamic_coefficients=not args.fixed_aerodynamics,
+            )
+        elif args.mode == "external_moment_blanking":
+            if level not in {0.0, 1.0}:
+                raise SystemExit("External-moment blanking levels must be 0 (observed) or 1 (blanked).")
+            options = replace(
+                options,
+                blank_observation_features=("Mx_ext", "My_ext", "Mz_ext") if level == 1.0 else (),
             )
         elif args.mode == "dropout":
             if not args.features:
@@ -135,7 +183,21 @@ def main() -> None:
         )
         rows.append({level_key: level, **summary, "result_dir": str(condition_dir)})
 
-    payload = robustness_summary(rows, level_key)
+    nominal_level = {
+        "initial_conditions": 1.0,
+        "observation_noise": 0.0,
+        "dt": args.dt,
+        "integration_dt": args.dt,
+        "actuator_delay": 0.0,
+        "dynamics": 0.0,
+        "external_moment_blanking": 0.0,
+        "dropout": 0.0,
+        "perturbation": 0.0,
+    }[args.mode]
+    baseline_matches = [index for index, value in enumerate(args.levels) if np.isclose(value, nominal_level)]
+    if not baseline_matches:
+        raise SystemExit(f"Robustness levels must include the nominal baseline {nominal_level:g}.")
+    payload = robustness_summary(rows, level_key, baseline_index=baseline_matches[0])
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_csv(args.output_dir / "robustness.csv", payload["conditions"])
     write_json(args.output_dir / "robustness.json", payload)

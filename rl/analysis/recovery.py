@@ -70,3 +70,58 @@ def recovery_metrics(
     }
     write_json(path / f"recovery_{event}.json", result)
     return result
+
+
+def task_recovery_metrics(
+    result_dir: str | Path,
+    *,
+    event: str = "perturbation_onset",
+    horizon_s: float = 2.0,
+) -> dict[str, object]:
+    """Measure post-event gate progression without a fixed-position reference.
+
+    This is an operational recovery proxy for a moving course, not a settling
+    time. Compare it against the zero-stress condition on the same seeds.
+    """
+
+    path = Path(result_dir)
+    steps = load_steps(path)
+    dt = float(read_json(path / "metadata.json")["dt"])
+    flags = np.asarray(steps[event], dtype=bool)
+    episode_ids = np.asarray(steps["episode_id"])
+    gate_crossings = np.asarray(steps["gate_crossing"], dtype=bool)
+    terminated = np.asarray(steps["terminated"], dtype=bool)
+    truncated = np.asarray(steps["truncated"], dtype=bool)
+    rows = []
+    for index in np.flatnonzero(flags):
+        episode = episode_ids[index]
+        end = index
+        while end + 1 < len(flags) and episode_ids[end + 1] == episode:
+            end += 1
+        horizon_end = min(end, index + max(1, int(round(horizon_s / dt))))
+        next_gate = np.flatnonzero(gate_crossings[index:end + 1])
+        next_gate_offset = int(next_gate[0]) if len(next_gate) else None
+        fully_observed = horizon_end < end or (horizon_end == end and (end - index) * dt >= horizon_s)
+        rows.append({
+            "episode_id": int(episode),
+            "time_to_next_gate_s": next_gate_offset * dt if next_gate_offset is not None else None,
+            "crossed_next_gate": next_gate_offset is not None,
+            "gates_within_horizon": int(np.count_nonzero(gate_crossings[index:horizon_end + 1])),
+            "gate_within_horizon": bool(np.any(gate_crossings[index:horizon_end + 1])),
+            "horizon_fully_observed": bool(fully_observed),
+            "terminated_before_horizon": bool(terminated[end] and not fully_observed),
+            "truncated_before_horizon": bool(truncated[end] and not fully_observed),
+            "reward_within_horizon": float(np.sum(steps["reward"][index:horizon_end + 1])),
+        })
+    result = {
+        "definition": {
+            "event": event,
+            "horizon_s": horizon_s,
+            "reference": "valid gate crossings and survival after the event, not pre-event absolute position",
+            "interpretation": "operational moving-course recovery proxy; compare to zero-stress same-seed rollouts",
+            "censoring": "time_to_next_gate_s is null when no next gate is crossed before episode end",
+        },
+        "events": rows,
+    }
+    write_json(path / f"task_recovery_{event}.json", result)
+    return result

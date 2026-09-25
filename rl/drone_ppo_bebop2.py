@@ -13,12 +13,15 @@ This is the non-legacy training entrypoint. It uses:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
 import subprocess
 import tempfile
 import time
+import zipfile
+from collections import deque
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -32,6 +35,7 @@ import torch as th
 from sb3_contrib import RecurrentPPO
 from stable_baselines3.common.callbacks import CheckpointCallback
 from stable_baselines3.common.torch_layers import FlattenExtractor
+from stable_baselines3.common.utils import get_schedule_fn
 from stable_baselines3.common.vec_env import VecMonitor
 from stable_baselines3 import PPO
 
@@ -50,6 +54,7 @@ from .utils.dynamics_models import quadrotor_sim_matlab
 from .utils.networks_LNN import CFC, ConvCfC
 from .utils.quadrotor_sim import body_to_world_state
 from .utils.plotting import plot_all_signals, plot_action_rollouts
+from .utils.velocity_curriculum import EpisodeVelocityMask, VelocityMaskScheduleCallback
 
 
 RL_ROOT = _RL_ROOT
@@ -90,6 +95,67 @@ def _torch_load_zipfile_compat():
         yield
     finally:
         th.load = original_load
+
+
+def _checkpoint_custom_objects(checkpoint: str | Path, policy_class, env) -> dict[str, object]:
+    """Return safe SB3 overrides for cross-NumPy checkpoint metadata.
+
+    NumPy 2 serializes array reconstruction helpers below ``numpy._core``;
+    NumPy 1 cannot import that namespace. The affected SB3 fields are runtime
+    rollout caches and Gymnasium spaces, none of which are learned parameters.
+    Detect those fields without unpickling them, replace the spaces from the
+    freshly constructed environment, and reset the caches. Policy weights still
+    load normally from ``policy.pth``.
+    """
+
+    custom_objects: dict[str, object] = {"policy_class": policy_class}
+    checkpoint_path = Path(checkpoint)
+    if not checkpoint_path.exists() or not zipfile.is_zipfile(checkpoint_path):
+        return custom_objects
+
+    try:
+        with zipfile.ZipFile(checkpoint_path) as archive:
+            saved_data = json.loads(archive.read("data"))
+    except (KeyError, OSError, zipfile.BadZipFile, json.JSONDecodeError):
+        return custom_objects
+
+    incompatible_keys: set[str] = set()
+    for key, value in saved_data.items():
+        if not isinstance(value, dict) or ":serialized:" not in value:
+            continue
+        try:
+            payload = base64.b64decode(value[":serialized:"])
+        except (TypeError, ValueError):
+            continue
+        if b"numpy._core" in payload:
+            incompatible_keys.add(key)
+
+    if not incompatible_keys:
+        return custom_objects
+
+    supported = {
+        "_last_obs", "_last_episode_starts", "ep_info_buffer",
+        "observation_space", "action_space",
+    }
+    unsupported = incompatible_keys - supported
+    if unsupported:
+        names = ", ".join(sorted(unsupported))
+        raise RuntimeError(
+            f"Checkpoint contains unsupported NumPy-2 serialized fields: {names}. "
+            "Load it with the Python environment used for training."
+        )
+
+    num_envs = int(getattr(env, "num_envs", 1))
+    window = int(saved_data.get("stats_window_size") or 100)
+    replacements = {
+        "_last_obs": None,
+        "_last_episode_starts": np.ones(num_envs, dtype=bool),
+        "ep_info_buffer": deque(maxlen=window),
+        "observation_space": env.observation_space,
+        "action_space": env.action_space,
+    }
+    custom_objects.update({key: replacements[key] for key in incompatible_keys})
+    return custom_objects
 
 
 def _canonical_policy_type(policy_type: str) -> str:
@@ -427,6 +493,16 @@ def make_env(
 
 
 def train(args: argparse.Namespace) -> None:
+    if args.velocity_mask_curriculum:
+        if args.track != "figure8_gates" or args.no_vel or args.no_ang_vel or args.low_obs:
+            raise ValueError("Velocity curriculum requires full figure-eight observations (no --no-vel, --no-ang-vel or --low-obs).")
+        if args.num_state_history != 0:
+            raise ValueError("Velocity curriculum currently requires --num-state-history 0.")
+    if not args.cont and any(
+        value is not None for value in (args.resume_batch_size, args.resume_learning_rate, args.resume_n_epochs)
+    ):
+        raise ValueError("Resume hyperparameter overrides require --cont.")
+
     algo_cls, policy_class, policy_kwargs = resolve_bebop2_algorithm(args)
     algo_tag = args.policy_type
     output_tag = args.output_tag if hasattr(args, "output_tag") and args.output_tag else "ckpt"
@@ -460,7 +536,8 @@ def train(args: argparse.Namespace) -> None:
         ),
         observation_configuration=(
             f"figure8 gate-relative observation; no_vel={args.no_vel}; "
-            f"no_ang_vel={args.no_ang_vel}; low_obs={args.low_obs}"
+            f"no_ang_vel={args.no_ang_vel}; low_obs={args.low_obs}; "
+            f"velocity_mask_curriculum={args.velocity_mask_curriculum}"
             if figure8
             else "19 target-relative states, BEBOP2_BC_BASELINE normalization"
         ),
@@ -470,6 +547,10 @@ def train(args: argparse.Namespace) -> None:
     (run_dir / "metadata.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
 
     train_env = make_env(args, num_envs=args.num_envs, seed=args.seed)
+    velocity_mask = None
+    if args.velocity_mask_curriculum:
+        velocity_mask = EpisodeVelocityMask(train_env, seed=args.seed)
+        train_env = velocity_mask
     env = VecMonitor(train_env)
 
     if args.cont:
@@ -481,8 +562,18 @@ def train(args: argparse.Namespace) -> None:
                 model_path,
                 env=env,
                 device=args.device,
-                custom_objects={"policy_class": policy_class},
+                custom_objects=_checkpoint_custom_objects(model_path, policy_class, env),
             )
+        model.tensorboard_log = str(run_dir)
+        if args.resume_batch_size is not None:
+            model.batch_size = args.resume_batch_size
+        if args.resume_learning_rate is not None:
+            model.learning_rate = args.resume_learning_rate
+            model.lr_schedule = get_schedule_fn(args.resume_learning_rate)
+            for group in model.policy.optimizer.param_groups:
+                group["lr"] = args.resume_learning_rate
+        if args.resume_n_epochs is not None:
+            model.n_epochs = args.resume_n_epochs
     else:
         algo_kwargs: dict[str, Any] = {}
         model = algo_cls(
@@ -520,11 +611,19 @@ def train(args: argparse.Namespace) -> None:
     )
     attach_gradient_logger(model.policy)
     grad_cb = GradientEpisodePrintCallback()
+    callbacks = [checkpoint_cb, grad_cb]
+    if velocity_mask is not None:
+        callbacks.append(VelocityMaskScheduleCallback(
+            velocity_mask,
+            warmup_steps=args.velocity_mask_warmup_steps,
+            ramp_steps=args.velocity_mask_ramp_steps,
+            offset_steps=args.velocity_mask_offset_steps,
+        ))
 
     start = time.time()
     model.learn(
         total_timesteps=args.total_timesteps,
-        callback=[checkpoint_cb, grad_cb],
+        callback=callbacks,
         progress_bar=True,
     )
     model.save(final_checkpoint)
@@ -631,7 +730,7 @@ def render(args: argparse.Namespace) -> None:
                 args.cont,
                 env=env,
                 device=args.device,
-                custom_objects={"policy_class": policy_class},
+                custom_objects=_checkpoint_custom_objects(args.cont, policy_class, env),
             )
         _synchronize_recurrent_timespan(model, args)
         obs = env.reset()
@@ -703,7 +802,7 @@ def render(args: argparse.Namespace) -> None:
             args.cont,
             env=load_env,
             device=args.device,
-            custom_objects={"policy_class": policy_class},
+            custom_objects=_checkpoint_custom_objects(args.cont, policy_class, load_env),
         )
     _synchronize_recurrent_timespan(model, args)
     load_env.close()
@@ -793,6 +892,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint-freq", type=int, default=78_125)
     parser.add_argument("--tensorboard-log", type=str, default="")
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--disable-cudnn",
+        action="store_true",
+        help=(
+            "Disable cuDNN while keeping CUDA enabled. This provides a native "
+            "PyTorch fallback for recurrent layers on systems where cuDNN "
+            "cannot initialize."
+        ),
+    )
     parser.add_argument("--n-epochs", type=int, default=6)
     parser.add_argument(
         "--recurrent-critic",
@@ -845,6 +953,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bc-value-hidden-dim", type=int, default=64)
     parser.add_argument("--residual-scale", type=float, default=0.05)
     parser.add_argument("--cont", type=str, default="")
+    parser.add_argument(
+        "--velocity-mask-curriculum", action="store_true",
+        help="Gradually hide translational velocity for whole episodes while keeping full observation shape.",
+    )
+    parser.add_argument("--velocity-mask-warmup-steps", type=int, default=5_000_000)
+    parser.add_argument("--velocity-mask-ramp-steps", type=int, default=40_000_000)
+    parser.add_argument(
+        "--velocity-mask-offset-steps", type=int, default=0,
+        help="Curriculum steps already completed when resuming one of its own checkpoints.",
+    )
+    parser.add_argument("--resume-batch-size", type=int, default=None)
+    parser.add_argument("--resume-learning-rate", type=float, default=None)
+    parser.add_argument("--resume-n-epochs", type=int, default=None)
     parser.add_argument("--dt", type=float, default=0.01)
     parser.add_argument("--tau", type=float, default=0.06)
     parser.add_argument("--max-steps", type=int, default=3000)
@@ -949,6 +1070,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--randomization-factor", type=float, default=0.30)
     parser.add_argument("--randomize-aerodynamic-coefficients", action="store_true")
     args = parser.parse_args()
+    if min(args.velocity_mask_warmup_steps, args.velocity_mask_ramp_steps, args.velocity_mask_offset_steps) < 0:
+        parser.error("Velocity curriculum step counts must be non-negative.")
+    if args.resume_batch_size is not None and args.resume_batch_size <= 0:
+        parser.error("--resume-batch-size must be positive.")
+    if args.resume_learning_rate is not None and args.resume_learning_rate <= 0:
+        parser.error("--resume-learning-rate must be positive.")
+    if args.resume_n_epochs is not None and args.resume_n_epochs <= 0:
+        parser.error("--resume-n-epochs must be positive.")
     track_artifact = _track_artifact_name(args.track)
     if not args.tensorboard_log:
         args.tensorboard_log = str(RL_OUTPUT_ROOT / "tensorboard" / track_artifact)
@@ -1035,6 +1164,9 @@ def resolve_bebop2_algorithm(args):
 
 if __name__ == "__main__":
     parsed_args = parse_args()
+    if parsed_args.disable_cudnn:
+        th.backends.cudnn.enabled = False
+        print("cuDNN disabled; using native PyTorch CUDA kernels for recurrent layers.")
     if parsed_args.validate_env:
         validate_environment(parsed_args)
     elif parsed_args.render:

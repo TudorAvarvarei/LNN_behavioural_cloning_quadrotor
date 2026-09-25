@@ -11,7 +11,7 @@ from ..analysis.io import flatten_summary_means, read_json, write_json, write_ro
 from ..analysis.loading import build_args
 from ..analysis.plotting import plot_robustness
 from ..analysis.robustness import first_degradation_level, normalized_robustness_auc, robustness_degradation
-from ..analysis.recovery import recovery_metrics
+from ..analysis.recovery import recovery_metrics, task_recovery_metrics
 from ..analysis.rollout import (
     DropoutConfig,
     InitialConditionConfig,
@@ -90,8 +90,10 @@ def main() -> None:
         ))
         if args.mode.startswith("dropout_"):
             recovery_metrics(result_dir, event="observation_restoration")
+            task_recovery_metrics(result_dir, event="observation_restoration")
         elif args.mode == "perturbation":
             recovery_metrics(result_dir, event="perturbation_onset")
+            task_recovery_metrics(result_dir, event="perturbation_onset")
         means = flatten_summary_means(read_json(result_dir / "summary.json"))
         rows.append({"stress_value": stress, "result_dir": str(result_dir), **means})
     important = [metric for metric in ("total_reward", "gates_crossed", "full_cycle_success", "success", "failure", "policy_action_delta_rms") if metric in rows[0]]

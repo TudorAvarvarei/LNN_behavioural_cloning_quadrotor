@@ -73,8 +73,7 @@ class Lightning_Model(L.LightningModule):
     def forward(self, x, hx=None, timespans=None):
         # Separate time channel if present
         if self.with_time and timespans is None:
-            timespans = x[:, :, -1:]
-            x = x[:, :, :-1]
+            x, timespans = self._split_time_channel(x)
         return self.model(x, hx, timespans)
 
     def configure_optimizers(self):
@@ -113,12 +112,22 @@ class Lightning_Model(L.LightningModule):
             return x, None
 
         if x.ndim == 3:
-            return x[:, :, :-1], x[:, :, -1:]
+            features, timespans = x[:, :, :-1], x[:, :, -1:]
+        elif x.ndim == 4:
+            features = x[:, :, :, :-1]
+            if str(self.config.get("model", {}).get("type", "")).lower() == "ctrnn":
+                timespans = x[:, :, -1, -1:]
+            else:
+                timespans = x[:, :, :, -1:]
+        else:
+            raise ValueError(f"Unsupported input rank for time splitting: {x.shape}")
 
-        if x.ndim == 4:
-            return x[:, :, :, :-1], x[:, :, :, -1:]
-
-        raise ValueError(f"Unsupported input rank for time splitting: {x.shape}")
+        if (
+            str(self.config.get("model", {}).get("type", "")).lower() == "ctrnn"
+            and "dt" in self.config["dataset"]["input_labels"]
+        ):
+            timespans = timespans * 2.0
+        return features, timespans
 
     def _unwrap_model_output(self, output):
         """

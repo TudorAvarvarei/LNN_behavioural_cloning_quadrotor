@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -15,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from analysis.efficiency import benchmark_inference
+from analysis.interventions import freeze_liquid_dynamics, load_nominal_liquid_value
 from analysis.io import software_metadata, write_csv, write_json
 from analysis.metrics import HoverCriteria
 from analysis.models import architecture_name, load_model_bundle
@@ -22,6 +24,7 @@ from analysis.open_loop import evaluate_open_loop, prepare_test_arrays
 from analysis.plotting import plot_result_directory
 from analysis.rollout import (
     HoverPerturbation,
+    ObservationBias,
     ObservationDropout,
     ObservationNoise,
     RolloutOptions,
@@ -60,6 +63,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset-split", choices=["train", "val", "test"], default="test")
     parser.add_argument("--no-save-predictions", action="store_true")
     parser.add_argument("--dt", type=float, default=0.01)
+    parser.add_argument("--integration-dt", type=float, help="Maximum physics substep; defaults to one integration step per controller update.")
     parser.add_argument("--duration", type=float, default=4.0)
     parser.add_argument("--integration-method", default="rk4")
     parser.add_argument("--implicit-iterations", type=int, default=1)
@@ -75,6 +79,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--angular-rate-scale", type=float, default=1.0)
     parser.add_argument("--record-hidden", action="store_true")
     parser.add_argument("--record-internal", action="store_true")
+    parser.add_argument("--memory-reset-interval", type=int, default=0, metavar="K", help="Reset recurrent state before every K-th policy update; 0 disables the intervention.")
+    parser.add_argument("--observation-bias", type=float, default=0.0, help="Constant physical-observation bias added to selected features.")
+    parser.add_argument("--bias-features", type=_csv_tuple, default=())
     parser.add_argument("--observation-noise", type=float, default=0.0, help="Physical-observation standard deviation.")
     parser.add_argument("--noise-features", type=_csv_tuple, default=())
     parser.add_argument("--dropout-features", type=_csv_tuple, default=())
@@ -85,6 +92,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-timespan-mode", choices=["matched", "nominal"], default="matched")
     parser.add_argument("--nominal-model-dt", type=float)
     parser.add_argument("--timing-jitter-std", type=float, default=0.0)
+    parser.add_argument("--actuator-delay-steps", type=int, default=0, help="FIFO command delay in controller updates.")
+    parser.add_argument("--blank-features", type=_csv_tuple, default=(), help="Features permanently replaced by physical zero without changing success semantics.")
+    parser.add_argument("--dynamics-randomization", type=float, default=0.0, help="Per-episode Bebop 2 parameter variation factor, e.g. 0.1 for +/-10%%.")
+    parser.add_argument("--fixed-aerodynamics", action="store_true", help="Do not randomize aerodynamic coefficients during dynamics randomization.")
+    parser.add_argument("--freeze-liquid-from-result", type=Path, help="Freeze dense CfC gate/LTC effective time constant to the per-neuron mean recorded in this nominal result.")
     parser.add_argument("--perturb-position", type=_triple, default=(0.0, 0.0, 0.0))
     parser.add_argument("--perturb-velocity", type=_triple, default=(0.0, 0.0, 0.0))
     parser.add_argument("--perturb-attitude", type=_triple, default=(0.0, 0.0, 0.0))
@@ -152,24 +164,46 @@ def main() -> None:
                     after_settled_hover=args.perturb_after_hover or args.perturb_onset is None,
                     onset_time=args.perturb_onset,
                 )
+            liquid_freeze = None
+            freeze_context = nullcontext()
+            if args.freeze_liquid_from_result is not None:
+                quantity, nominal_value = load_nominal_liquid_value(model, args.freeze_liquid_from_result)
+                liquid_freeze = {
+                    "quantity": quantity,
+                    "source_result": str(args.freeze_liquid_from_result.resolve()),
+                    "per_neuron_nominal_mean": nominal_value.tolist(),
+                    "definition": (
+                        "CfC: fixed interpolation gate. LTC: fixed cm/total_conductance while "
+                        "the synaptic reversal-potential numerator remains dynamic."
+                    ),
+                }
+                freeze_context = freeze_liquid_dynamics(model, nominal_value)
             options = RolloutOptions(
-                dt=args.dt, duration=args.duration,
+                dt=args.dt, integration_dt=args.integration_dt, duration=args.duration,
                 integration_method=args.integration_method,
                 implicit_iterations=args.implicit_iterations,
                 model_timespan_mode=args.model_timespan_mode,
                 nominal_model_dt=args.nominal_model_dt,
                 timing_jitter_std=args.timing_jitter_std,
+                actuator_delay_steps=args.actuator_delay_steps,
+                blank_observation_features=args.blank_features,
+                dynamics_randomization_factor=args.dynamics_randomization,
+                randomize_aerodynamic_coefficients=not args.fixed_aerodynamics,
+                memory_reset_interval=args.memory_reset_interval,
+                observation_bias=ObservationBias(args.observation_bias, args.bias_features),
                 observation_noise=ObservationNoise(args.observation_noise, args.noise_features),
                 observation_dropout=dropout, perturbation=perturbation,
                 record_hidden=args.record_hidden, record_internal=args.record_internal,
+                liquid_freeze=liquid_freeze,
             )
-            summary, _, _ = evaluate_closed_loop(
-                model, config, checkpoint_path, resolved_config, args.project_root.resolve(),
-                model_dir / "closed_loop", device, args.episodes, args.seed, criteria, options,
-                position_scale=args.position_scale, velocity_scale=args.velocity_scale,
-                attitude_scale=args.attitude_scale, angular_rate_scale=args.angular_rate_scale,
-                near_target_scale=args.near_target_scale,
-            )
+            with freeze_context:
+                summary, _, _ = evaluate_closed_loop(
+                    model, config, checkpoint_path, resolved_config, args.project_root.resolve(),
+                    model_dir / "closed_loop", device, args.episodes, args.seed, criteria, options,
+                    position_scale=args.position_scale, velocity_scale=args.velocity_scale,
+                    attitude_scale=args.attitude_scale, angular_rate_scale=args.angular_rate_scale,
+                    near_target_scale=args.near_target_scale,
+                )
             combined.update(summary)
 
         if args.mode in {"both", "efficiency"}:

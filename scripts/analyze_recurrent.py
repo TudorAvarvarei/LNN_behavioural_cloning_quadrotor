@@ -69,6 +69,7 @@ def main() -> None:
     if metadata.get("ncp_wiring"):
         result["ncp_group_activity"] = ncp_group_activity(hidden, metadata["ncp_wiring"])
     internal_keys = [key for key in steps if key.startswith("internal_")]
+    internal_phase_rows = []
     if internal_keys:
         result["internal_quantities_by_phase"] = {}
         for key in internal_keys:
@@ -76,11 +77,34 @@ def main() -> None:
             for code, phase_name in ((0, "recovery"), (1, "approach"), (2, "stabilized_hover")):
                 values = steps[key][steps["phase_code"] == code]
                 if values.size and np.any(np.isfinite(values)):
+                    finite = values[np.isfinite(values)]
+                    aggregate = {
+                        "finite_values": int(finite.size),
+                        "overall_mean": float(np.mean(finite)),
+                        "overall_std": float(np.std(finite)),
+                        "overall_median": float(np.median(finite)),
+                        "overall_q25": float(np.quantile(finite, 0.25)),
+                        "overall_q75": float(np.quantile(finite, 0.75)),
+                        "overall_min": float(np.min(finite)),
+                        "overall_max": float(np.max(finite)),
+                    }
                     result["internal_quantities_by_phase"][key][phase_name] = {
                         "per_neuron_mean": np.nanmean(values, axis=0),
                         "per_neuron_std": np.nanstd(values, axis=0),
-                        "overall_mean": float(np.nanmean(values)),
+                        **aggregate,
                     }
+                    internal_phase_rows.append({
+                        "quantity": key[len("internal_"):],
+                        "phase": phase_name,
+                        "timesteps": int(values.shape[0]),
+                        "neurons": int(values.shape[1]) if values.ndim > 1 else 1,
+                        **aggregate,
+                    })
+        result["internal_quantity_interpretation"] = {
+            "phase_statistics": "Computed over all finite neuron-by-timestep values in each phase; use the median and IQR when distributions are skewed.",
+            "definitions": metadata.get("internal_quantity_definitions", {}),
+        }
+        write_csv(output_dir / "internal_quantities_by_phase.csv", internal_phase_rows)
 
     event_window_values = tuple(float(value) for value in args.event_window.split(","))
     if len(event_window_values) != 2:
@@ -95,6 +119,13 @@ def main() -> None:
         for window in windows:
             episode = int(window["episode_id"][0])
             event_indices = window["values"].reshape(-1).astype(int)
+            event_rows_for_episode = np.flatnonzero(
+                (steps["episode_id"] == episode) & ((steps["event_code"] & int(bit)) != 0)
+            )
+            event_index = int(event_rows_for_episode[0])
+            reference_index = event_index - 1
+            if reference_index < 0 or steps["episode_id"][reference_index] != episode:
+                reference_index = event_index
             for relative_time, row in zip(window["relative_time"], event_indices):
                 event_row = {
                     "event": event_name,
@@ -104,6 +135,7 @@ def main() -> None:
                     "velocity_magnitude": float(steps["velocity_magnitude"][row]),
                     "angular_rate_magnitude": float(steps["angular_rate_magnitude"][row]),
                     "hidden_norm": float(np.linalg.norm(hidden[row])),
+                    "hidden_displacement": float(np.linalg.norm(hidden[row] - hidden[reference_index])),
                     "action_norm": float(np.linalg.norm(steps["action"][row])),
                     "action_delta_norm": (
                         float(np.linalg.norm(steps["action"][row] - steps["action"][row - 1]))
@@ -117,6 +149,7 @@ def main() -> None:
     write_csv(output_dir / "event_windows.csv", event_rows)
     result["event_analysis"] = {
         "window_seconds": event_window_values,
+        "hidden_displacement_reference": "last saved recurrent state before the event (zero at episode-start events)",
         "events_with_samples": sorted({row["event"] for row in event_rows}),
         "rows": len(event_rows),
     }

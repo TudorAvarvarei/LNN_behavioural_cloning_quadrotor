@@ -3,24 +3,15 @@
 File: networks.py
 
 Purpose:
-    Defines custom neural network building blocks for continuous-time and
-    discrete-time recurrent architectures beyond standard LNNs. Includes:
-      - CellModel: a single update unit combining input and recurrent weights.
-      - CT_RNN_Cell: continuous-time RNN cell with learnable time constants.
-      - CT_RNN: multi-layer continuous-time recurrent network using CT_RNN_Cell.
-      - SimpleRNN: a wrapper around nn.RNN for discrete-time sequence modeling.
-
-Key Functionality:
-    - Implements state updates via Euler-like integration in CT_RNN.
-    - Learns per-neuron time scales and gating via parameters `a` and `tau`.
-    - Provides flexible sequence-to-sequence output for time-series tasks.
+    Defines standard recurrent baselines for the behavioural-cloning models.
+    The CTRNN integrates a leaky continuous-time state with a fixed, configurable
+    time constant and accepts one elapsed time per recurrent step.
 """
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import numpy as np
 
 class SimpleRNN(nn.Module):
     """
@@ -78,65 +69,54 @@ class SimpleRNN(nn.Module):
 
 
 class RecurrentLayer(torch.nn.Module):
-    def __init__(self, input_dim, hidden_size):
+    """Leaky state: tau * dv/dt = -v + W_h sigmoid(v) + W_x u."""
+
+    def __init__(self, input_dim, hidden_size, time_constant=0.1, default_dt=0.01):
         super().__init__()
-        self.alpha = 0.95  # time constant
-        self.preact_noise, self.postact_noise = 0.0, 0.0
+        if time_constant <= 0 or default_dt <= 0:
+            raise ValueError("CTRNN time_constant and default_dt must be positive seconds.")
+        self.time_constant = float(time_constant)
+        self.default_dt = float(default_dt)
+        # Require retraining: old checkpoints encoded the reset-state dynamics.
+        self.register_buffer("dynamics_version", torch.tensor(2, dtype=torch.int64))
         self.activation = torch.sigmoid
         self.hidden_size = hidden_size
         self.input_layer = torch.nn.Linear(input_dim, hidden_size)
         self.hidden_layer = torch.nn.Linear(hidden_size, hidden_size)
-    
-    def recurrence(self, fr_t, v_t, u_t):
-        """ Recurrence function """
-        # through input layer
-        w_in_u_t = self.input_layer(u_t)  # u_t @ W_in
-        # through hidden layer
-        w_hid_fr_t = self.hidden_layer(fr_t)  # fr_t @ W_hid + b
-        # update hidden state
-        v_t = (1-self.alpha)*v_t + self.alpha*(w_hid_fr_t+w_in_u_t)
-    
-        # add pre-activation noise
-        if self.preact_noise > 0:
-            preact_epsilon = torch.randn((u_t.size(0), self.hidden_size), device=u_t.device) * self.preact_noise
-            v_t = v_t + self.alpha*preact_epsilon
-    
-        # apply activation function
-        fr_t = self.activation(v_t)
-    
-        # add post-activation noise
-        if self.postact_noise > 0:
-            postact_epsilon = torch.randn((u_t.size(0), self.hidden_size), device=u_t.device) * self.postact_noise
-            fr_t = fr_t + postact_epsilon
-        
-        return fr_t, v_t
-    
-    def forward(self, input, fr_t=None, timespans=None):
-        """
-        Propogate input through the network.
-        @param input: shape=(seq_len, batch, input_dim), network input
-        @return stacked_states: shape=(seq_len, batch, hidden_size), stack of hidden layer status
-        """
-        v_t = torch.zeros((input.size(1), self.hidden_size), device=input.device)
-        if fr_t is None:
-            fr_t = self.activation(v_t)
-        # update hidden state and append to stacked_states
-        stacked_states = []
-        for i in range(input.size(0)):
-            fr_t, v_t = self.recurrence(fr_t, v_t, input[i])
-            # append to stacked_states
-            stacked_states.append(fr_t)
-  
-        return torch.stack(stacked_states, dim=0)
+
+    def recurrence(self, v_t, u_t, dt):
+        # Exponential Euler integrates the leak exactly while holding the
+        # input and recurrent drive fixed for this step.
+        alpha = -torch.expm1(-dt / self.time_constant)
+        drive = self.input_layer(u_t) + self.hidden_layer(self.activation(v_t))
+        v_t = v_t + alpha * (drive - v_t)
+        return self.activation(v_t), v_t
+
+    def forward(self, inputs, state=None, timespans=None):
+        """Process (T, B, F); return firing rates and final voltage (B, H)."""
+        v_t = inputs.new_zeros((inputs.shape[1], self.hidden_size)) if state is None else state
+        if v_t.shape != (inputs.shape[1], self.hidden_size):
+            raise ValueError("CTRNN state must have shape (batch, hidden_size).")
+        if timespans is None:
+            timespans = inputs.new_full((inputs.shape[0], inputs.shape[1]), self.default_dt)
+        if timespans.shape != (inputs.shape[0], inputs.shape[1]):
+            raise ValueError("CTRNN timespans must have shape (steps, batch).")
+        if not torch.isfinite(timespans).all() or (timespans < 0).any():
+            raise ValueError("CTRNN timespans must be finite and nonnegative seconds.")
+        outputs = []
+        for u_t, dt_t in zip(inputs.unbind(0), timespans.unbind(0)):
+            fr_t, v_t = self.recurrence(v_t, u_t, dt_t.unsqueeze(-1))
+            outputs.append(fr_t)
+        return torch.stack(outputs, dim=0), v_t
 
 
 class CTRNN(torch.nn.Module):
-    def __init__(self, input_dim, hidden_dim, output_dim):
+    def __init__(self, input_dim, hidden_dim, output_dim, time_constant=0.1, default_dt=0.01):
         super().__init__()
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.output_dim = output_dim
-        self.recurrent_layer = RecurrentLayer(input_dim, hidden_dim)
+        self.recurrent_layer = RecurrentLayer(input_dim, hidden_dim, time_constant, default_dt)
         self.readout_layer = torch.nn.Linear(hidden_dim, output_dim)
 
     @property
@@ -144,13 +124,87 @@ class CTRNN(torch.nn.Module):
         return self.hidden_dim
 
     def forward(self, inputs, hx=None, timespans=None):
-        inputs = inputs.permute(1, 0, 2)  # (seq_len, batch, input_dim)
-        hx = self.recurrent_layer(inputs, hx, timespans)
-        output = self.readout_layer(hx.float())
-        output = output.permute(1, 0, 2)  # (batch, seq_len, output_dim)
-        hx = hx.permute(1, 0, 2)  # (batch, seq_len, hidden_dim)  
-        hx = hx[:, -1, :]
-        return output, hx
+        if inputs.ndim != 3:
+            raise ValueError("CTRNN inputs must have shape (batch, steps, features).")
+        if timespans is not None:
+            timespans = torch.as_tensor(timespans, device=inputs.device, dtype=inputs.dtype)
+            if timespans.ndim == 3 and timespans.shape[-1] == 1:
+                timespans = timespans[..., 0]
+            if timespans.shape != inputs.shape[:2]:
+                raise ValueError("CTRNN timespans must have shape (batch, steps).")
+            timespans = timespans.transpose(0, 1)
+        rates, next_state = self.recurrent_layer(inputs.transpose(0, 1), hx, timespans)
+        return self.readout_layer(rates.transpose(0, 1)), next_state
+
+
+class LegacyRecurrentLayer(torch.nn.Module):
+    """Exact recurrent equations used by the pre-dynamics-v2 CT-RNN runs.
+
+    The voltage is reset to zero on every call while the firing-rate state is
+    carried between calls. Elapsed-time inputs are intentionally ignored. This
+    class exists only to evaluate checkpoints trained with those equations.
+    """
+
+    def __init__(self, input_dim, hidden_size):
+        super().__init__()
+        self.alpha = 0.95
+        self.preact_noise, self.postact_noise = 0.0, 0.0
+        self.activation = torch.sigmoid
+        self.hidden_size = hidden_size
+        self.input_layer = torch.nn.Linear(input_dim, hidden_size)
+        self.hidden_layer = torch.nn.Linear(hidden_size, hidden_size)
+
+    def recurrence(self, fr_t, v_t, u_t):
+        v_t = (1 - self.alpha) * v_t + self.alpha * (
+            self.hidden_layer(fr_t) + self.input_layer(u_t)
+        )
+        if self.preact_noise > 0:
+            epsilon = torch.randn(
+                (u_t.size(0), self.hidden_size), device=u_t.device
+            ) * self.preact_noise
+            v_t = v_t + self.alpha * epsilon
+        fr_t = self.activation(v_t)
+        if self.postact_noise > 0:
+            epsilon = torch.randn(
+                (u_t.size(0), self.hidden_size), device=u_t.device
+            ) * self.postact_noise
+            fr_t = fr_t + epsilon
+        return fr_t, v_t
+
+    def forward(self, inputs, fr_t=None, timespans=None):
+        del timespans  # The historical implementation did not use elapsed time.
+        v_t = torch.zeros((inputs.size(1), self.hidden_size), device=inputs.device)
+        if fr_t is None:
+            fr_t = self.activation(v_t)
+        stacked_states = []
+        for u_t in inputs.unbind(0):
+            fr_t, v_t = self.recurrence(fr_t, v_t, u_t)
+            stacked_states.append(fr_t)
+        return torch.stack(stacked_states, dim=0)
+
+
+class LegacyCTRNN(torch.nn.Module):
+    """Compatibility model for legacy CT-RNN checkpoints; do not train anew."""
+
+    def __init__(self, input_dim, hidden_dim, output_dim):
+        super().__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.output_dim = output_dim
+        self.recurrent_layer = LegacyRecurrentLayer(input_dim, hidden_dim)
+        self.readout_layer = torch.nn.Linear(hidden_dim, output_dim)
+
+    @property
+    def state_size(self):
+        return self.hidden_dim
+
+    def forward(self, inputs, hx=None, timespans=None):
+        if inputs.ndim != 3:
+            raise ValueError("LegacyCTRNN inputs must have shape (batch, steps, features).")
+        hidden_states = self.recurrent_layer(inputs.transpose(0, 1), hx, timespans)
+        output = self.readout_layer(hidden_states.float()).transpose(0, 1)
+        next_state = hidden_states.transpose(0, 1)[:, -1, :]
+        return output, next_state
 
 
 

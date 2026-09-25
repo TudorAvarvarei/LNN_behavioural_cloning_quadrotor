@@ -22,6 +22,11 @@ def add_rollout_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--labels", nargs="*", help="Labels for multiple checkpoints (same order as --checkpoint).")
     parser.add_argument("--record-recurrent", action="store_true")
     parser.add_argument("--record-internals", action="store_true")
+    parser.add_argument("--memory-reset-interval", type=int, default=0, metavar="K")
+    parser.add_argument("--freeze-liquid-from-result")
+    parser.add_argument("--policy-observation-bias", type=float, default=0.0)
+    parser.add_argument("--policy-observation-noise-std", type=float, default=0.0)
+    parser.add_argument("--policy-observation-indices", type=int, nargs="*", default=())
 
 
 def add_environment_arguments(parser: argparse.ArgumentParser) -> None:

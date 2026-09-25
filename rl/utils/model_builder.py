@@ -152,7 +152,13 @@ def build_recurrent_module(model_cfg: dict, input_size: int, output_size: int, s
         return SimpleRNN(input_dim=input_size, hidden_dim=hidden_units, output_dim=output_size)
 
     if model_type == "ctrnn":
-        return CTRNN(input_dim=input_size, hidden_dim=hidden_units, output_dim=output_size)
+        return CTRNN(
+            input_dim=input_size,
+            hidden_dim=hidden_units,
+            output_dim=output_size,
+            time_constant=float(model_cfg.get("time_constant", 0.1)),
+            default_dt=float(model_cfg.get("default_dt", 0.01)),
+        )
 
     if model_type == "gru":
         return GRU(input_dim=input_size, hidden_dim=hidden_units, output_dim=output_size)

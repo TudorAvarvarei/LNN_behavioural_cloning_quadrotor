@@ -24,6 +24,11 @@ time-parameterized reference trajectory.
   magnitudes `[1,5]`, vertical offset `[-1,1]`, velocity `[-0.5,0.5]`,
   roll/pitch `[-2*pi/9,2*pi/9]`, yaw `[-pi,pi]`, angular rates `[-1,1]`, and
   external moments `[-0.01,0.01]`. Robustness scaling leaves yaw unchanged.
+- Closed-loop dynamics are selected from the saved training dataset metadata.
+  Bebop 1 uses the original reduced model; datasets declaring
+  `bebop2_quadrotor_sim_matlab` use the corrected Bebop 2 aerodynamic model.
+  Scalar mass, inertia, actuator, geometry and atmosphere values present in
+  the dataset are checked against the selected implementation before rollout.
 - Motor targets/actions are dimensionless command fractions. `get_data` does
   not normalize `u`; simulator application clips it to `[0,1]`, then maps it to
   target rotor speed between 5000 and 10000 RPM. Open-loop results include raw
@@ -95,13 +100,15 @@ across pooled episodes.
 ## Sample efficiency
 
 Training fractions are opt-in and select complete trajectories before any
-sequence-window construction. The normal configuration remains unchanged.
-These commands are examples; they do not run automatically:
+sequence-window construction. Set `sample_efficiency.enabled`, `fraction`, and
+`seed` in `train_config.yaml`, then run `python3 train.py`.
 
-```bash
-python3 train.py --dataset-fraction 0.25 --subset-seed 42 --experiment-id cfc_frac25_seed42
-python3 train.py --dataset-fraction 0.50 --subset-seed 42 --experiment-id cfc_frac50_seed42
-python3 train.py --dataset-fraction 1.00 --subset-seed 42 --experiment-id cfc_frac100_seed42
+```yaml
+experiment_id: cfc_frac25_seed42
+sample_efficiency:
+  enabled: true
+  fraction: 0.25
+  seed: 42
 ```
 
 The 100% selector returns the original arrays unchanged. Saved configs record
@@ -141,25 +148,62 @@ before normalization, without changing input size:
 
 ```bash
 python3 scripts/evaluate_robustness.py --checkpoint CHECKPOINT --mode dropout \
-  --levels 0.1,0.2,0.5 --features vx,vy,vz --dropout-mode freeze \
+  --levels 0,0.1,0.2,0.5 --features vx,vy,vz --dropout-mode freeze \
   --dropout-trigger settled_hover --output-dir results/velocity_dropout
 ```
 
 Control-period robustness preserves physical episode duration. `matched` sends
 the actual evaluation dt to explicit-time models; `nominal` changes environment
-dt while retaining nominal model dt:
+dt while retaining nominal model dt. A fixed smaller integration substep keeps
+the controller-rate sweep separate from numerical integration:
 
 ```bash
 python3 scripts/evaluate_robustness.py --checkpoint CHECKPOINT --mode dt \
   --levels 0.005,0.01,0.02 --model-timespan-mode nominal --nominal-model-dt 0.01 \
+  --integration-dt 0.0025 \
   --output-dir results/dt_mismatch
+```
+
+Sweep numerical integration while keeping the controller and model period at
+0.01 s:
+
+```bash
+python3 scripts/evaluate_robustness.py --checkpoint CHECKPOINT \
+  --mode integration_dt --levels 0.01,0.005,0.0025,0.001 --dt 0.01 \
+  --output-dir results/integration_sweep --plot
+```
+
+Test a real actuator-command FIFO. `steps.npz` stores the applied command as
+`action` and the policy output as `commanded_action`:
+
+```bash
+python3 scripts/evaluate_robustness.py --checkpoint CHECKPOINT \
+  --mode actuator_delay --levels 0,1 --dt 0.01 --duration 8 --episodes 200 \
+  --output-dir results/actuator_delay --plot
+```
+
+Test paired per-episode Bebop 2 parameter mismatch:
+
+```bash
+python3 scripts/evaluate_robustness.py --checkpoint CHECKPOINT \
+  --mode dynamics --levels 0,0.1,0.2 --duration 8 --episodes 100 \
+  --output-dir results/dynamics_mismatch --plot
+```
+
+Withhold the exact external moments from the policy while retaining them in
+the simulated dynamics:
+
+```bash
+python3 scripts/evaluate_robustness.py --checkpoint CHECKPOINT \
+  --mode external_moment_blanking --levels 0,1 --duration 8 --episodes 100 \
+  --output-dir results/external_moment_blanking --plot
 ```
 
 Controlled recovery begins only after dwell-confirmed hover:
 
 ```bash
 python3 scripts/evaluate_robustness.py --checkpoint CHECKPOINT --mode perturbation \
-  --levels 0.5,1,1.5 --perturb-position 1,0,0 --duration 8 \
+  --levels 0,0.5,1,1.5 --perturb-position 1,0,0 --duration 8 \
   --output-dir results/hover_recovery
 ```
 
@@ -197,7 +241,8 @@ exact interpolation gate, pure CfC records the exact exponential decay rate and
 its reciprocal, and LTC records `cm / total_conductance` at the incoming state
 before ODE unfolds. Wired CfC/NCP dynamic gates are marked unsupported rather
 than inferred from a dense-cell formula; NCP hidden activity and wiring groups
-remain available.
+remain available. `internal_quantities_by_phase.csv` reports the mean, standard
+deviation, median, interquartile range and extrema for each supported quantity.
 
 ## Local stability
 
@@ -217,20 +262,102 @@ Adams-Bashforth/Moulton rollouts are rejected because legacy step files do not
 record their previous-derivative memory; Euler, RK4 and implicit integration are
 supported.
 
+## Causal recurrent tests
+
+These tests are evaluation-time interventions; checkpoints are never modified.
+Periodic memory reset is available for every recurrent BC model. `K=0` is the
+nominal control and `K=1` removes all across-step recurrent memory (an explicit
+input sequence window, when configured, is deliberately retained):
+
+```bash
+for K in 0 1 5 10 25 50; do
+  python3 scripts/evaluate_bc.py --checkpoint CHECKPOINT --mode closed-loop \
+    --episodes 100 --seed 42 --record-hidden --memory-reset-interval "$K" \
+    --output-dir "results/memory_k${K}"
+done
+```
+
+Run that sweep separately for architecture-matched full-state and
+partial-observation checkpoints. Do not force partial-observation labels onto a
+full-state checkpoint, because its input dimension was fixed during training.
+
+Event-aligned displacement, action, gate/time-constant, and recovery plots reuse
+the existing detailed rollout:
+
+```bash
+python3 scripts/evaluate_bc.py --checkpoint CHECKPOINT --mode closed-loop \
+  --episodes 100 --seed 42 --duration 8 --perturb-after-hover \
+  --perturb-velocity 1,0,0 --record-hidden --record-internal \
+  --output-dir results/event_nominal
+python3 scripts/analyze_recurrent.py results/event_nominal/MODEL/closed_loop \
+  --event-window=-0.5,1.5 --plot
+```
+
+`hidden_displacement` is measured from the last saved hidden state before each
+event. Dense default/no-gate CfC and dense LTC internals are supported. Wired
+NCP-CfC is deliberately rejected because it has several layer-local gates; pure
+CfC is rejected by gate freezing because its liquid quantity is a decay rate,
+not an interpolation gate.
+
+Freeze a dense liquid model to the per-neuron mean measured in a nominal run:
+
+```bash
+python3 scripts/evaluate_bc.py --checkpoint CHECKPOINT --mode closed-loop \
+  --episodes 100 --seed 42 --record-hidden --record-internal \
+  --output-dir results/liquid_nominal
+python3 scripts/evaluate_bc.py --checkpoint CHECKPOINT --mode closed-loop \
+  --episodes 100 --seed 42 --record-hidden --record-internal \
+  --freeze-liquid-from-result results/liquid_nominal/MODEL/closed_loop \
+  --output-dir results/liquid_frozen
+```
+
+For LTC this holds `cm / total_conductance` fixed per neuron but retains the
+dynamic synaptic reversal-potential numerator; it isolates time-scale adaptation
+without freezing the whole cell.
+
+Paired bias/noise drift requires three runs with the same checkpoint, episode
+count, and seed:
+
+```bash
+python3 scripts/evaluate_bc.py --checkpoint CHECKPOINT --mode closed-loop --episodes 100 --seed 42 \
+  --record-hidden --output-dir results/drift_nominal
+python3 scripts/evaluate_bc.py --checkpoint CHECKPOINT --mode closed-loop --episodes 100 --seed 42 \
+  --record-hidden --observation-bias .05 --bias-features p,q,r --output-dir results/drift_bias
+python3 scripts/evaluate_bc.py --checkpoint CHECKPOINT --mode closed-loop --episodes 100 --seed 42 \
+  --record-hidden --observation-noise .05 --noise-features p,q,r --output-dir results/drift_noise
+python3 scripts/compare_latent_drift.py \
+  --nominal results/drift_nominal/MODEL/closed_loop \
+  --bias results/drift_bias/MODEL/closed_loop \
+  --noise results/drift_noise/MODEL/closed_loop --output results/latent_drift
+```
+
+The comparison uses only exact shared `(episode_id, step)` pairs, so early
+termination is not padded or compared against a different physical time.
+
+## Paired model comparisons
+
+Evaluations made with the same seed contain the same initial states. Compare
+two closed-loop result directories with paired bootstrap intervals and an exact
+McNemar test:
+
+```bash
+python3 scripts/compare_paired.py REFERENCE/closed_loop CANDIDATE/closed_loop \
+  --output-dir results/paired/reference_vs_candidate
+```
+
+This measures evaluation-episode uncertainty and does not replace independently
+trained seeds.
+
 ## Deliberately unsupported or limited items
 
 - The simulator exposes no ground/map-boundary/excess-attitude termination
   events. Evaluation therefore does not invent them. It reports numerical
   failure, timeout after reaching a neighborhood without stabilization, or
   timeout without reaching the neighborhood.
-- Actuator-tau, aerodynamic and general parameter-randomization sweeps are not
-  added because the simulator exposes those as module constants rather than a
-  safe per-rollout configuration. Observation noise/dropout, initial-condition
-  scaling, timing variation and state perturbations are supported.
-- No Bebop-1-to-Bebop-2 fine-tuning implementation exists in this folder.
-  Training/evaluation metadata and cross-checkpoint aggregation accept
-  `transfer.initialization_source` and `fine_tuning_epochs`, enabling comparison
-  when such checkpoints are provided, without inventing a transfer method.
+- `dataset.with_delay` denotes supervised target alignment
+  `x_t -> u_(t+delay)`. Training remains an action-prediction horizon rather
+  than a simulated delay. Evaluation can separately add an actuator-command
+  FIFO with `--mode actuator_delay`.
 - An external-force injection API and a trustworthy instantaneous mapping from
   motor commands through actuator dynamics to virtual thrust/moments are not
   exposed. Recovery supports position, velocity, attitude and angular-rate

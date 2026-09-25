@@ -67,13 +67,19 @@ def first_degradation_level(
     return None
 
 
-def robustness_summary(rows: list[dict[str, Any]], level_key: str, threshold_percent: float = 20.0) -> dict[str, Any]:
-    rows = add_baseline_degradation(rows)
+def robustness_summary(
+    rows: list[dict[str, Any]],
+    level_key: str,
+    threshold_percent: float = 20.0,
+    baseline_index: int = 0,
+) -> dict[str, Any]:
+    rows = add_baseline_degradation(rows, baseline_index=baseline_index)
     levels = [float(row[level_key]) for row in rows]
     success = [float(row.get("hover_success_rate", np.nan)) for row in rows]
     degradation_values = [float(row.get("hover_success_rate_percentage_degradation", np.nan)) for row in rows]
     return {
         "level_key": level_key,
+        "baseline_level": float(rows[baseline_index][level_key]),
         "conditions": rows,
         "normalized_success_auc": normalized_robustness_auc(levels, success),
         "degradation_threshold_percent": threshold_percent,

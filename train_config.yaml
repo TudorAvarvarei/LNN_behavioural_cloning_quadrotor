@@ -1,3 +1,8 @@
+# Experiment controls. Change these fields between runs, then launch with:
+#   python train.py
+experiment_id: null  # Give each run a unique name; null adds a UTC timestamp.
+frontend: conv       # conv | mlp | none
+
 training:  # Lightning training hyperparameters
   max_epochs: 20
   lr: 0.001
@@ -5,12 +10,18 @@ training:  # Lightning training hyperparameters
   seed: 42
   wandb_project: Autonomous-Quadrotor-Training
 
-# Disabled by default. CLI example: --dataset-fraction 0.25 --subset-seed 42.
 # Selection is by complete trajectories before sequence-window construction.
 sample_efficiency:
   enabled: false
   fraction: 1.0
-  seed: 42
+  seed: 43
+
+# Optional exact-weight initialization for transfer learning. The source and
+# target architectures must have identical parameter names and tensor shapes.
+transfer:
+  initialization_checkpoint: null
+  initialization_source: scratch
+  fine_tuning_epochs: null
 
 dataset:  # Dataset labels and preprocessing flags
   input_labels: [dx, dy, dz, vx, vy, vz, phi, theta, psi, p, q, r, Mx_ext, My_ext, Mz_ext, omega, dt]
@@ -36,16 +47,14 @@ train_ablation:  # Training-time feature removal; persisted into saved configs/c
   remove_feature_groups: []  # Example: [velocity]
   remove_features: []  # Example: [phi, theta]
 
-mlp_block:  # Optional feature MLP before the recurrent controller
-  value: false
-  no_layers: [64, 128, 128, 256]
+mlp_block:  # Used when frontend: mlp
+  # Four linear layers; parameter-matched to the base convolutional frontend.
+  no_layers: [128, 256, 488, 256]
 
-conv_block:  # Optional convolutional feature extractor
-  value: true
+conv_block:  # Used when frontend: conv
   output_dim: 256
 
-sequencing:  # Sliding-window extraction for history-based models
-  value: true
+sequencing:  # value is derived automatically from frontend
   seq_len: 1
 
 dataloader:  # Shared loader settings for train/validation
@@ -55,7 +64,7 @@ dataloader:  # Shared loader settings for train/validation
   drop_last: true
 
 model:  # Core controller definition
-  type: cfc          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
+  type: ncp          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
   no_neurons_layer: 64
   ode_unfolds: 6
   cfc_mode: default  # default | pure | no_gate

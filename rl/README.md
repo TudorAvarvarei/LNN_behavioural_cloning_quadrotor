@@ -258,6 +258,7 @@ Recommended next implementation steps:
 
 1. Smoke-test [drone_ppo_bebop2.py](drone_ppo_bebop2.py) with the command above.
 2. Load the trained CfC checkpoint from `checkpoints/` using the saved YAML in `configs/`.
+
 3. Use the CfC controller as either:
    - an action prior/residual controller, where PPO learns a small correction on top of CfC commands;
    - an initialization for a compatible PyTorch policy, if the SB3 policy architecture is adapted to the CfC network.
@@ -269,3 +270,24 @@ Recommended next implementation steps:
    - `runs/` for TensorBoard/log outputs.
 
 For this project, the residual-controller route is usually safer: it preserves the learned Bebop1 behavior and lets PPO compensate for the Bebop2 dynamics mismatch.
+
+## Selected learning-screen campaign
+
+`selected_learning_checkpoints.txt` pins one exact checkpoint for each of the 24
+figure-eight campaign models. This is a fixed selection from five-episode
+learning screens, not a held-out best-model claim. It includes partial LTC
+checkpoints and preserves the original final-checkpoint campaign unchanged.
+
+Run the complete regeneration in a persistent terminal from the repository root:
+
+```bash
+tmux new -s rl_selected
+./LNN_behavioural_cloning_quadrotor/rl/run_selected_learning_campaign.sh
+```
+
+The script validates every checkpoint, writes to `rl/results/figure8_selected/`,
+and records `campaign.log` and a copy of the selection manifest there. It runs
+nominal, learning, benchmark, deep, comparisons, robustness, and causal in that
+order; the last two stages are particularly expensive. To continue after an
+interruption, set `RESUME=1` and optionally `START_STAGE=benchmark` (or another
+stage name). No existing result directory is deleted.
