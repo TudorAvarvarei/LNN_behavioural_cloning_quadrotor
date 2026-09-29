@@ -1,146 +1,138 @@
-# RL evaluation and analysis
+# Evaluation and recurrent-state analysis
 
-This package is evaluation-only. It reuses `drone_ppo_bebop2.make_env`,
-`resolve_bebop2_algorithm`, the existing SB3 checkpoint loader, and the existing
-quadrotor environments. It never changes reward, dynamics, policy equations, or
-training defaults.
+The `analysis` packages operate on saved BC or RL rollout bundles. They do not
+change rewards, dynamics, policy equations, or training defaults. A reproducible
+bundle records its checkpoint, environment, integration settings, evaluation
+seed, per-episode metrics, and step arrays in `metadata.json`, `summary.json`,
+`episodes.csv`, and `steps.npz`.
 
-The central collector writes `metadata.json`, `episodes.csv`, `summary.json`,
-`summary.csv`, compressed `steps.npz`, and `figures/`. State arrays in
-`steps.npz` use world coordinates: `[x,y,z,vx,vy,vz,phi,theta,psi,p,q,r,
-Mx,My,Mz,motor1..motor4]`. Policy actions, normalized Bebop motor commands,
-commanded rotor speeds, and actual motor states are separate arrays.
+Run commands from the repository root.
 
-Run commands from the directory containing the
-`LNN_behavioural_cloning_quadrotor` package. Representative commands are:
+## Collect recurrent data
+
+BC:
 
 ```bash
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models evaluate \
-  --checkpoint CHECKPOINT.zip --architecture auto --episodes 20 --seed 0 \
-  --output rl/results/nominal
-
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models aggregate \
-  rl/results/seed0 rl/results/seed1 rl/results/seed2 \
-  --output rl/results/across_seeds.json
-
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models benchmark \
-  --checkpoint CHECKPOINT.zip --output rl/results/latency --warmup 100 --iterations 2000
-
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_learning_curve \
-  --discover-from CHECKPOINT_6400000_steps.zip --episodes 5 --output rl/results/learning
-
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_robustness \
-  --checkpoint CHECKPOINT.zip --mode initial_condition --stress-values 1 1.5 2 3 \
-  --episodes 20 --output rl/results/initial_conditions
-
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_robustness \
-  --checkpoint CHECKPOINT.zip --mode rate_noise --stress-values 0 .05 .1 .2 \
-  --episodes 20 --output rl/results/rate_noise
+python scripts/evaluate_bc.py \
+  --checkpoint checkpoints/MODEL.ckpt --config configs/MODEL.yaml \
+  --mode closed-loop --episodes 100 --duration 8 --dwell-time 0 \
+  --record-hidden --record-internal \
+  --output-dir results/bc_recurrent
 ```
 
-Record recurrent data explicitly (it is off by default), then run probes and
-event analysis from the saved result:
+RL:
 
 ```bash
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models evaluate \
-  --checkpoint CHECKPOINT.zip --episodes 20 --record-recurrent --record-internals \
-  --output rl/results/recurrent
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent probe \
-  --result rl/results/recurrent --alpha 1
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent summary \
-  --result rl/results/recurrent --event gate_crossing --pre .5 --post 1
+python -m rl.scripts.evaluate_models evaluate \
+  --checkpoint rl/checkpoints/MODEL.zip --architecture auto \
+  --episodes 100 --seed 0 --record-recurrent --record-internals \
+  --output rl/results/recurrent/MODEL
 ```
 
-Dropout, perturbation/recovery, saliency, and stability are intentionally
-separate from headline evaluation:
+## Linear probes and event summaries
+
+BC recurrent summaries, probes, optional lag sensitivity, and plots:
 
 ```bash
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_robustness \
-  --checkpoint CHECKPOINT.zip --mode dropout_velocity --stress-values .1 .2 .5 \
-  --dropout-onset 1 --episodes 10 --record-recurrent --output rl/results/dropout
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_robustness \
-  --checkpoint CHECKPOINT.zip --mode perturbation --stress-values 0 .5 1 \
+python scripts/analyze_recurrent.py \
+  results/bc_recurrent/MODEL/closed_loop --max-lag 50 --plot
+```
+
+RL linear probe and gate-aligned summary:
+
+```bash
+python -m rl.scripts.analyze_recurrent probe \
+  --result rl/results/recurrent/MODEL --alpha 1
+
+python -m rl.scripts.analyze_recurrent summary \
+  --result rl/results/recurrent/MODEL \
+  --event gate_crossing --pre 0.5 --post 1.0
+```
+
+Probe train/test splits are made by episode, not by individual timestep.
+Decodability establishes that information is linearly accessible in recurrent
+state; it does not establish that the action head uses that information.
+
+## Perturbation and recovery
+
+Collect an RL velocity-impulse sweep and align recurrent signals to the event:
+
+```bash
+python -m rl.scripts.evaluate_robustness \
+  --checkpoint rl/checkpoints/MODEL.zip --architecture auto \
+  --mode perturbation --stress-values 0 1 --episodes 100 \
   --perturbation-kind velocity --perturbation-vector 1 0 0 \
-  --perturbation-onset 1 --episodes 10 --output rl/results/perturbation
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent recovery \
-  --result rl/results/perturbation/stress_002_1
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_sensitivity instantaneous \
-  --result rl/results/recurrent --samples 64 --virtual-controls
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_sensitivity history \
-  --result rl/results/recurrent --history 50 --samples 16
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_stability recurrent \
-  --result rl/results/recurrent --sample-index 100
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_stability closed-loop \
-  --result rl/results/recurrent --sample-index 100 --epsilon 1e-4 1e-5 1e-6
+  --record-recurrent --output rl/results/velocity_impulse/MODEL
+
+python -m rl.scripts.analyze_recurrent recovery \
+  --result rl/results/velocity_impulse/MODEL/stress_001_1 \
+  --event perturbation_onset
 ```
 
-Important boundaries:
+Use the same evaluation seeds and initial conditions for nominal and perturbed
+runs. Recovery definitions and event times are stored in the result metadata.
 
-- Full-cycle success is eight environment-reported gate crossings. Target index
-  wrapping is not treated as an event by itself.
-- Failure breakdown retains all simultaneously reported flags and does not infer
-  a priority.
-- Dropout is applied after the environment constructs (and, where applicable,
-  normalizes) the observation, immediately before policy inference.
-- Matched and fixed-policy-dt sweeps are distinct `dt_matched` and `dt_fixed`
-  modes. Episode steps are adjusted to preserve physical duration.
-- CfC interpolation gates and unwired pure-CfC/LTC time constants follow the
-  installed `ncps` equations exactly. Wired NCP layer-local gates are reported as
-  unsupported.
-- Stability outputs are sampled local diagnostics only. Gate switches and
-  terminal surfaces are rejected; history/AB2 configurations are rejected when
-  their complete Markov state was not saved.
+## Memory and liquid interventions
 
-Recurrent causal interventions are also available in the central collector:
+Periodic recurrent-state reset is a collector option:
 
-For the trained figure-8 result models, the campaign resolves checkpoint paths
-and full/partial observation flags automatically. From the workspace root run:
+```text
+BC: --memory-reset-interval K
+RL: --memory-reset-interval K
+```
+
+Evaluate each of `K = 0, 1, 5, 10, 25, 50` into a separate directory. `K=0`
+is the unreset baseline.
+
+For CfC or LTC, first collect a nominal rollout with internal recording, then
+freeze the per-neuron nominal liquid quantity in a second rollout:
 
 ```bash
-PYTHON_BIN=/home/schemin/miniconda3/envs/lnn/bin/python \
-CAUSAL_EPISODES=100 \
-./LNN_behavioural_cloning_quadrotor/rl/run_results_campaign.sh causal \
-  cfc_full cfc_no_vel cfc_no_ang_vel
+python -m rl.scripts.evaluate_models evaluate \
+  --checkpoint rl/checkpoints/MODEL.zip --architecture auto \
+  --episodes 100 --record-recurrent --record-internals \
+  --output rl/results/liquid_nominal/MODEL
+
+python -m rl.scripts.evaluate_models evaluate \
+  --checkpoint rl/checkpoints/MODEL.zip --architecture auto \
+  --episodes 100 --record-recurrent --record-internals \
+  --freeze-liquid-from-result rl/results/liquid_nominal/MODEL \
+  --output rl/results/liquid_frozen/MODEL
 ```
 
-Outputs are written below
-`rl/results/figure8_campaign/causal/<model>/`. Override the root with
-`RESULTS_ROOT=/path/to/results`, memory intervals with
-`MEMORY_INTERVALS='0 1 5 10 25 50'`, and matched bias/noise amplitude with
-`LATENT_PERTURBATION=0.05`. Use the `status` action to see the exact checkpoint
-selected for each slug. Current LTC campaign endpoints are partial, so they are
-excluded unless `INCLUDE_PARTIAL=1` is explicitly supplied.
+For CfC this freezes the interpolation gate. For LTC it freezes the effective
+`cm / total_conductance` quantity while the synaptic numerator remains dynamic.
+
+## Sensitivity, memory decay, and stability
 
 ```bash
-# K=0 is nominal; repeat for K=1,5,10,25,50 and for each full/partial checkpoint.
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models evaluate \
-  --checkpoint CHECKPOINT.zip --episodes 100 --seed 42 --record-recurrent \
-  --memory-reset-interval 10 --output rl/results/memory_k10
+python -m rl.scripts.analyze_sensitivity history \
+  --result rl/results/recurrent/MODEL --history 50 --samples 16
 
-# Calibrate, then freeze a dense CfC gate or dense LTC effective time constant.
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models evaluate \
-  --checkpoint CHECKPOINT.zip --episodes 100 --seed 42 --record-recurrent --record-internals \
-  --output rl/results/liquid_nominal
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models evaluate \
-  --checkpoint CHECKPOINT.zip --episodes 100 --seed 42 --record-recurrent --record-internals \
-  --freeze-liquid-from-result rl/results/liquid_nominal --output rl/results/liquid_frozen
+python scripts/analyze_memory_timescales.py \
+  --domain rl --result rl/results/recurrent/MODEL \
+  --output rl/results/recurrent/MODEL/local_memory
+
+python -m rl.scripts.analyze_stability recurrent \
+  --result rl/results/recurrent/MODEL --sample-index 100
+
+python -m rl.scripts.analyze_stability closed-loop \
+  --result rl/results/recurrent/MODEL --sample-index 100 \
+  --epsilon 1e-4 1e-5 1e-6
 ```
 
-After a perturbation rollout, event plots include paired-to-pre-event hidden
-displacement, actions, and the recorded CfC/LTC quantity. Recovery alignment
-uses the explicit band-and-dwell definition saved by the recovery analysis:
+These Jacobian and spectral-radius results are local diagnostics, not global
+stability certificates. Closed-loop analysis rejects samples that do not meet
+its stationarity and event-boundary checks.
 
-```bash
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent recovery \
-  --result RESULT --event perturbation_onset
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent summary \
-  --result RESULT --event perturbation_onset --pre .5 --post 1.5
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent summary \
-  --result RESULT --event perturbation_recovery --pre .5 --post 1
-```
+## Result interpretation
 
-For bias/noise drift, make nominal, bias, and noise runs with identical seeds,
-`--record-recurrent`, and the same `--policy-observation-indices`. Bias/noise is
-applied in the final SB3 policy-observation coordinates (after any environment
-normalization). Compare either BC or RL result bundles with
-`scripts/compare_latent_drift.py` from the package directory.
+- Full-cycle RL success requires eight reported gate crossings.
+- BC success uses the configured hover criteria and dwell time; `dwell-time=0`
+  gives the first-entry criterion used in the paper.
+- Bias and noise are applied in policy-observation coordinates after any
+  environment normalization.
+- Hidden-state norms and drift are comparable across conditions within one
+  architecture, but not directly across differently parameterized state spaces.
+- Success-conditioned quantities must be reported with success rate; retain
+  failed trajectories for all-episode/censored comparisons.

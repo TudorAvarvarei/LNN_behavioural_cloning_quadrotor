@@ -110,18 +110,12 @@ class Lightning_Model(L.LightningModule):
 
         Training, validation, and testing all consume the same `(x, timespans)`
         representation so there is only one place that needs to understand how
-        time is packed into the dataset tensors.
+        time is packed into the dataset tensors. The data loader has already
+        converted the original collocation-grid `dt` to the elapsed time between
+        consecutive recurrent samples, so model-specific rescaling here would
+        make training and explicit-timespan rollout disagree.
         """
-        features, timespans = split_time_channel(x, self.with_time)
-        if (
-            timespans is not None
-            and str(self.config.get("model", {}).get("type", "")).lower() == "ctrnn"
-            and "dt" in self.config["dataset"]["input_labels"]
-        ):
-            # get_data historically stores dt / 2 for liquid-model experiments.
-            # Restore physical seconds for the CTRNN without changing those data.
-            timespans = timespans * 2.0
-        return features, timespans
+        return split_time_channel(x, self.with_time)
 
     def _unwrap_model_output(self, output):
         """

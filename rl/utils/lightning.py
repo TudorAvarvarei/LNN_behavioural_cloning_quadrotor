@@ -106,7 +106,10 @@ class Lightning_Model(L.LightningModule):
 
         Training, validation, and testing all consume the same `(x, timespans)`
         representation so there is only one place that needs to understand how
-        time is packed into the dataset tensors.
+        time is packed into the dataset tensors. The data loader has already
+        converted the original collocation-grid `dt` to the elapsed time between
+        consecutive recurrent samples, so model-specific rescaling here would
+        make training and explicit-timespan rollout disagree.
         """
         if not self.with_time:
             return x, None
@@ -122,11 +125,6 @@ class Lightning_Model(L.LightningModule):
         else:
             raise ValueError(f"Unsupported input rank for time splitting: {x.shape}")
 
-        if (
-            str(self.config.get("model", {}).get("type", "")).lower() == "ctrnn"
-            and "dt" in self.config["dataset"]["input_labels"]
-        ):
-            timespans = timespans * 2.0
         return features, timespans
 
     def _unwrap_model_output(self, output):

@@ -85,6 +85,59 @@ Multiple checkpoints can be passed by repeating `--checkpoint` and `--label`.
 uses batch size one, warm-up, inference mode, CUDA synchronization when
 applicable, recurrent state propagation, and excludes loading/simulation time.
 
+Dataset-initialized closed-loop MEC/MED at first hover entry:
+
+```bash
+python3 scripts/evaluate_bc_hover_energy.py \
+  --dataset-path ../Simulation/datasets/hover_dataset_test_correct_yaw_tau_006.npz \
+  --duration 4 --output-dir results/bc_hover_energy
+```
+
+With no `--checkpoint` arguments, this evaluates the six main architecture
+checkpoints plus CT-RNN-v2. The model and recorded expert start from the same
+dataset state. Success is the first sample satisfying the hover thresholds
+(`dwell_time=0`); MEC and paired model-minus-expert MED stop at each
+trajectory's own first entry. Horizon-censored metrics are also reported so
+failed model rollouts are not silently excluded.
+
+Recalculate success from stored rollouts under the same first-entry BC rule,
+without rerunning any controller:
+
+```bash
+PYTHON_BIN=/home/schemin/miniconda3/envs/lnn/bin/python \
+  ./scripts/recalculate_all_success_rates.sh
+```
+
+This scans the BC plant-mismatch, velocity-impulse, periodic-reset, bias/noise,
+and timing campaigns. Success is the first entry inside the fixed-hover
+thresholds (`dwell_time=0`); for the velocity impulse, the search begins at the
+recorded perturbation onset. The script also integrates the applied four-motor
+commands to report successful-arrival and horizon-censored MEC. It does not
+read or modify RL results. The BC CT-RNN guard accepts only
+`conv_ctrnn_n64_bebop2_20260921t152123z_epoch=19_val_loss=0.000099.ckpt`.
+Use `scripts/recalculate_success_rates.py --help` to change the rule or scan
+additional result roots. Outputs are written to
+`results/recalculated_success_rates/`.
+
+Re-run the selected full-observation RL table experiments with 100 fresh
+episodes per condition (seed 0), without overwriting the earlier 10/20-episode
+results:
+
+```bash
+./rl/run_selected_table_evaluations_100.sh all
+```
+
+The resumable runner covers nominal performance, rigid-body/actuator plant
+mismatch at 10% and 20% (aerodynamic coefficients fixed), the +1 m/s velocity
+impulse, matched/nominal policy timing at 5/10/20 ms, periodic recurrent-state
+reset, and the paired position-channel bias/noise experiment. Results go to
+`rl/results/figure8_selected_100ep/`. It compiles CSV, Markdown, and LaTeX
+tables at the end. To compile again without rerunning evaluations:
+
+```bash
+./rl/run_selected_table_evaluations_100.sh compile
+```
+
 Aggregate checkpoint/seed results:
 
 ```bash

@@ -1,6 +1,6 @@
 # Experiment controls. Change these fields between runs, then launch with:
 #   python train.py
-experiment_id: null  # Give each run a unique name; null adds a UTC timestamp.
+experiment_id: cfc_bebop2_seed42
 frontend: conv       # conv | mlp | none
 
 training:  # Lightning training hyperparameters
@@ -26,10 +26,10 @@ transfer:
 dataset:  # Dataset labels and preprocessing flags
   input_labels: [dx, dy, dz, vx, vy, vz, phi, theta, psi, p, q, r, Mx_ext, My_ext, Mz_ext, omega, dt]
   output_labels: [u]
-  train_path: ../Simulation/datasets/hover_dataset_train_correct_yaw_tau_006.npz
-  val_path: ../Simulation/datasets/hover_dataset_val_correct_yaw_tau_006.npz
-  test_path: ../Simulation/datasets/hover_dataset_test_correct_yaw_tau_006.npz
-  normalization_dataset_path: ../Simulation/datasets/hover_dataset_correct_yaw_tau_006.npz
+  train_path: datasets/hover_dataset_train_correct_yaw_tau_006.npz
+  val_path: datasets/hover_dataset_val_correct_yaw_tau_006.npz
+  test_path: datasets/hover_dataset_test_correct_yaw_tau_006.npz
+  normalization_dataset_path: datasets/hover_dataset_correct_yaw_tau_006.npz
   bebop_model: 'bebop2'  # Select 'bebop1' for the original limits or 'bebop2' to derive limits from the chosen dataset
   # Min/max bounds are derived from train_path and reused for validation/test/simulation.
   # Set normalization_dataset_path only if the reference normalization dataset differs.
@@ -64,7 +64,7 @@ dataloader:  # Shared loader settings for train/validation
   drop_last: true
 
 model:  # Core controller definition
-  type: ncp          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
+  type: cfc          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
   no_neurons_layer: 64
   ode_unfolds: 6
   cfc_mode: default  # default | pure | no_gate

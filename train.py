@@ -13,6 +13,7 @@ This is the main training entrypoint for the refactored pipeline. The script:
 
 from __future__ import annotations
 
+import argparse
 import json
 import random
 import re
@@ -495,9 +496,19 @@ def train_controller(
     return best_ckpt
 
 
-def main() -> Path:
+def main(argv: list[str] | None = None) -> Path:
     project_root = Path(__file__).resolve().parent
-    config_path = project_root / "train_config.yaml"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=project_root / "train_config.yaml",
+        help="Training YAML (default: train_config.yaml next to this script).",
+    )
+    args = parser.parse_args(argv)
+    config_path = args.config
+    if not config_path.is_absolute():
+        config_path = Path.cwd() / config_path
     return train_controller(config_path, project_root)
 
 
