@@ -6,15 +6,16 @@ training:  # Lightning training hyperparameters
   wandb_project: Autonomous-Quadrotor-Training
 
 dataset:  # Dataset labels and preprocessing flags
-  input_labels: [dx, dy, dz, vx, vy, vz, phi, theta, psi, p, q, r, Mx_ext, My_ext, Mz_ext, omega]
+  input_labels: [dx, dy, dz, vx, vy, vz, phi, theta, psi, p, q, r, Mx_ext, My_ext, Mz_ext, omega, dt]
   output_labels: [u]
-  train_path: datasets/hover_dataset_train.npz
-  val_path: datasets/hover_dataset_val.npz
+  train_path: ../Simulation/datasets/hover_dataset_train_bebop2_corrected_sign.npz
+  val_path: ../Simulation/datasets/hover_dataset_val_bebop2_corrected_sign.npz
+  bebop_model: 'bebop2'  # Select 'bebop1' for the original limits or 'bebop2' to derive limits from the chosen dataset
   normalized: true
   with_noise: false
   with_bias: false
-  with_delay: false
-  delay_steps: 2
+  with_delay: true
+  delay_steps: 1
 
 train_ablation:  # Training-time feature removal; persisted into saved configs/checkpoint names
   enabled: false
@@ -26,7 +27,7 @@ mlp_block:  # Optional feature MLP before the recurrent controller
   no_layers: [64, 128, 128, 256]
 
 conv_block:  # Optional convolutional feature extractor
-  value: false
+  value: true
   output_dim: 256
 
 sequencing:  # Sliding-window extraction for history-based models
@@ -40,7 +41,7 @@ dataloader:  # Shared loader settings for train/validation
   drop_last: true
 
 model:  # Core controller definition
-  type: mlp          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
+  type: ltc          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
   no_neurons_layer: 64
   ode_unfolds: 6
   cfc_mode: default  # default | pure | no_gate
@@ -54,7 +55,7 @@ model:  # Core controller definition
   backbone_units: 128
   backbone_layers: 1
   backbone_dropout: 0.0
-  activation: relu
+  activation: lecun_tanh
   mixed_memory: false
   scale_factor: 1.0
   hidden_layers: [120, 120, 120]  # Used only when model.type == mlp

@@ -1,5 +1,8 @@
 datasets/
 __pycache__/
+<<<<<<< HEAD
 Gustavo/
+=======
+>>>>>>> a0135b5c66c943e5f6f3f5fba01e468797bf14a9
 checkpoints/
 configs/

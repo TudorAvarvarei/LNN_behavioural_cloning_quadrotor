@@ -1,20 +1,20 @@
-model_path: "mlp_epoch=19_val_loss=0.003130.ckpt"  # Saved checkpoint/config stem from training
+model_path: "conv_cfc_default_n64_bebop2_epoch=19_val_loss=0.000098.ckpt"  # Saved checkpoint/config stem from training
 
 dataset:  # Test dataset selection
   desired_trajectories: 1
-  test_path: datasets/hover_dataset_test.npz
+  test_path: ../Simulation/datasets/hover_dataset_test_bebop2_corrected.npz
 
-trajectory_plotter: false  # Plot the first trajectory after evaluation
+trajectory_plotter: true  # Plot the first trajectory after evaluation
 sensitivity_analysis: true  # Evaluate the whole test set instead of a single random subset
 
 dataloader:  # Test-time loader settings
   batch_size: 1
-  num_workers: 8
+  num_workers: 1
   pin_memory: false
   drop_last: true
 
 ablation:  # Automated feature ablation suite
-  enabled: true
+  enabled: false
   fill_value: 0.0
   feature_sets:
     position: [dx, dy, dz]

@@ -80,6 +80,9 @@ def _default_checkpoint_name(config: dict) -> str:
     for tag in train_ablation_cfg.get("name_tags", []):
         parts.append(str(tag))
 
+    model_dataset = config.get("dataset", {})
+    parts.append(str(model_dataset.get("bebop_model", "bebop2")).strip())
+
     return "_".join(_sanitize_name_part(part) for part in parts if str(part).strip()) or "controller"
 
 
@@ -139,13 +142,15 @@ def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
         path=dataset_cfg["train_path"],
         normalized=dataset_cfg.get("normalized", True),
         with_noise=dataset_cfg.get("with_noise", False),
-        with_bias=dataset_cfg.get("with_bias", False)
+        with_bias=dataset_cfg.get("with_bias", False),
+        bebop_model=dataset_cfg.get("bebop_model", "bebop2"),
     )
     val_input, val_output = get_data(
         input_labels=dataset_cfg["input_labels"],
         output_labels=dataset_cfg["output_labels"],
         path=dataset_cfg["val_path"],
-        normalized=dataset_cfg.get("normalized", True)
+        normalized=dataset_cfg.get("normalized", True),
+        bebop_model=dataset_cfg.get("bebop_model", "bebop2"),
     )
 
     if config.get("sequencing", {}).get("value", False):
@@ -169,6 +174,16 @@ def _prepare_arrays(config: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
             val_input = val_input[:, :, :-delay]
         train_output = train_output[:, :, delay:]
         val_output = val_output[:, :, delay:]
+
+    if config.get("model", {}).get("type", "mlp") == "mlp":
+        # (N, C, T) -> (N, T, C) -> (N*T, C)
+        train_input = (train_input.transpose(0, 2, 1).reshape(-1, train_input.shape[1]))
+
+        train_output = (train_output.transpose(0, 2, 1).reshape(-1, train_output.shape[1]))
+
+        val_input = (val_input.transpose(0, 2, 1).reshape(-1, val_input.shape[1]))
+
+        val_output = (val_output.transpose(0, 2, 1).reshape(-1, val_output.shape[1]))
 
     return train_input, train_output, val_input, val_output
 
