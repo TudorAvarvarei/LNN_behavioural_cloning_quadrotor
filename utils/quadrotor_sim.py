@@ -10,6 +10,7 @@ discretization schemes, checkpoint-backed model loading, and closed-loop rollout
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
@@ -19,10 +20,46 @@ from .config import dataset_dims, resolve_checkpoint
 from .data import get_norm_vectors
 from .model_builder import build_controller_network
 from .lightning import Lightning_Model
-from .normalization_limits import (
-    G, IXX, IYY, IZZ, KH, KOMEGA, KP, KPV, KQ, KQV, KR1, KR2, KRR, KX, KY, KZ,
-    MASS, OMEGA_MAX, OMEGA_MIN, TAU,
-)
+try:
+    # Entry points in this repository normally add the BC project directory to
+    # sys.path, making ``rl`` a top-level package.
+    from rl.utils.dynamics_models import (
+        dynamics as selected_dynamics,
+        get_dynamics_info,
+        set_dynamics_model,
+    )
+except ImportError:  # Package-style import fallback.
+    from ..rl.utils.dynamics_models import (
+        dynamics as selected_dynamics,
+        get_dynamics_info,
+        set_dynamics_model,
+    )
+
+
+_DYNAMICS_ALIASES = {
+    "bebop1": "quadrotor_sim_original",
+    "bebop2": "quadrotor_sim_matlab",
+    "bebop2_quadrotor_sim_matlab": "quadrotor_sim_matlab",
+    "corrected_bebop2_matlab": "quadrotor_sim_matlab",
+    "quadrotor_sim": "quadrotor_sim_original",
+    "quadrotor_sim_original": "quadrotor_sim_original",
+    "quadrotor_sim_matlab": "quadrotor_sim_matlab",
+}
+_DATASET_CONSTANT_TO_MODULE = {
+    "g": "G",
+    "mass": "MASS",
+    "Ixx": "IXX",
+    "Iyy": "IYY",
+    "Izz": "IZZ",
+    "tau": "TAU",
+    "omega_min": "OMEGA_MIN",
+    "omega_max": "OMEGA_MAX",
+    "rho": "RHO",
+    "rotor_radius": "R",
+    "arm_l": "L",
+    "arm_b": "B",
+}
+_configured_dynamics: dict[str, object] | None = None
 
 
 STATE_LABELS = [
@@ -76,59 +113,111 @@ def body_to_world_trajectory(states_body: np.ndarray) -> np.ndarray:
 
 def dynamics(state: np.ndarray, action: np.ndarray) -> np.ndarray:
     """Evaluate the continuous-time quadrotor dynamics for one state/action pair."""
-    (
-        dx, dy, dz, vx, vy, vz,
-        phi, theta, psi, p, q, r,
-        mx, my, mz, omega1, omega2, omega3, omega4,
-    ) = state
-    u1, u2, u3, u4 = action
+    return selected_dynamics(state, action)
 
-    d_dx = -q * dz + r * dy - vx
-    d_dy = p * dz - r * dx - vy
-    d_dz = -p * dy + q * dx - vz
 
-    omegas = omega1 + omega2 + omega3 + omega4
-    omegas2 = omega1**2 + omega2**2 + omega3**2 + omega4**2
+def _scalar_dataset_metadata(dataset_path: Path) -> dict[str, object]:
+    """Load only scalar simulator metadata from a dataset archive."""
+    if not dataset_path.is_file():
+        raise FileNotFoundError(f"Dynamics metadata dataset not found: {dataset_path}")
+    wanted = {"dynamics_model", "rotor_yaw_sign", *_DATASET_CONSTANT_TO_MODULE}
+    metadata: dict[str, object] = {}
+    with np.load(dataset_path, allow_pickle=False) as dataset:
+        for key in wanted.intersection(dataset.files):
+            value = np.asarray(dataset[key])
+            if value.size != 1:
+                continue
+            scalar = value.item()
+            if isinstance(scalar, bytes):
+                scalar = scalar.decode()
+            metadata[key] = scalar
+    return metadata
 
-    d_vx = -q * vz + r * vy - G * np.sin(theta) - KX * omegas * vx
-    d_vy = p * vz - r * vx + G * np.cos(theta) * np.sin(phi) - KY * omegas * vy
-    d_vz = (
-        -p * vy + q * vx + G * np.cos(theta) * np.cos(phi)
-        - KZ * omegas * vz - KOMEGA * omegas2 - KH * (vx**2 + vy**2)
-    )
 
-    d_phi = p + q * np.sin(phi) * np.tan(theta) + r * np.cos(phi) * np.tan(theta)
-    d_theta = q * np.cos(phi) - r * np.sin(phi)
-    d_psi = q * np.sin(phi) / np.cos(theta) + r * np.cos(phi) / np.cos(theta)
+def _metadata_dataset_path(config: dict, project_root: str | Path) -> Path:
+    dataset_cfg = config.get("dataset", {})
+    path = dataset_cfg.get("normalization_dataset_path", dataset_cfg.get("train_path"))
+    if path is None:
+        raise KeyError(
+            "A normalization_dataset_path or train_path is required to select simulator dynamics."
+        )
+    candidate = Path(path)
+    return candidate.resolve() if candidate.is_absolute() else (Path(project_root) / candidate).resolve()
 
-    d_omega1 = (OMEGA_MIN + u1 * (OMEGA_MAX - OMEGA_MIN) - omega1) / TAU
-    d_omega2 = (OMEGA_MIN + u2 * (OMEGA_MAX - OMEGA_MIN) - omega2) / TAU
-    d_omega3 = (OMEGA_MIN + u3 * (OMEGA_MAX - OMEGA_MIN) - omega3) / TAU
-    d_omega4 = (OMEGA_MIN + u4 * (OMEGA_MAX - OMEGA_MIN) - omega4) / TAU
 
-    tau_x = KP * (omega1**2 - omega2**2 - omega3**2 + omega4**2) + KPV * vy + mx
-    tau_y = KQ * (omega1**2 + omega2**2 - omega3**2 - omega4**2) + KQV * vx + my
-    tau_z = (
-        KR1 * (-omega1 + omega2 - omega3 + omega4)
-        + KR2 * (-d_omega1 + d_omega2 - d_omega3 + d_omega4)
-        - KRR * r + mz
-    )
+def configure_dynamics_from_config(config: dict, project_root: str | Path) -> dict[str, object]:
+    """Select and validate Bebop dynamics using the saved training dataset.
 
-    d_p = (q * r * (IYY - IZZ) + tau_x) / IXX
-    d_q = (p * r * (IZZ - IXX) + tau_y) / IYY
-    d_r = (p * q * (IXX - IYY) + tau_z) / IZZ
+    The dataset's ``dynamics_model`` field is authoritative when present.
+    Older Bebop 1 datasets do not contain that field, so their saved
+    ``dataset.bebop_model`` value is used as the compatibility fallback.
+    """
+    global _configured_dynamics
+    dataset_path = _metadata_dataset_path(config, project_root)
+    dataset_metadata = _scalar_dataset_metadata(dataset_path)
+    dataset_cfg = config.get("dataset", {})
+    declared = str(dataset_metadata.get("dynamics_model", "")).strip()
+    fallback = str(dataset_cfg.get("bebop_model", "bebop1")).strip().lower()
+    selector = declared or fallback
+    model_name = _DYNAMICS_ALIASES.get(selector)
+    if model_name is None:
+        valid = ", ".join(sorted(_DYNAMICS_ALIASES))
+        raise ValueError(
+            f"Unsupported dataset dynamics selector '{selector}' from {dataset_path}. "
+            f"Known selectors: {valid}"
+        )
 
-    return np.array(
-        [
-            d_dx, d_dy, d_dz,
-            d_vx, d_vy, d_vz,
-            d_phi, d_theta, d_psi,
-            d_p, d_q, d_r,
-            0.0, 0.0, 0.0,
-            d_omega1, d_omega2, d_omega3, d_omega4,
-        ],
-        dtype=np.float64,
-    )
+    module = set_dynamics_model(model_name)
+    if "tau" in dataset_metadata and hasattr(module, "set_motor_tau"):
+        module.set_motor_tau(float(dataset_metadata["tau"]))
+    if "rotor_yaw_sign" in dataset_metadata and hasattr(module, "set_rotor_yaw_sign"):
+        module.set_rotor_yaw_sign(float(dataset_metadata["rotor_yaw_sign"]))
+
+    validated_constants: dict[str, float] = {}
+    for dataset_key, module_key in _DATASET_CONSTANT_TO_MODULE.items():
+        if dataset_key not in dataset_metadata or not hasattr(module, module_key):
+            continue
+        expected = float(dataset_metadata[dataset_key])
+        actual = float(getattr(module, module_key))
+        if not np.isclose(actual, expected, rtol=1e-7, atol=1e-12):
+            raise ValueError(
+                f"Dynamics constant mismatch for {dataset_key}: dataset {dataset_path} "
+                f"contains {expected}, but {model_name}.{module_key} is {actual}."
+            )
+        validated_constants[dataset_key] = actual
+
+    info = get_dynamics_info()
+    _configured_dynamics = {
+        "model": info.name,
+        "description": info.description,
+        "selection_source": "dataset.dynamics_model" if declared else "config.dataset.bebop_model",
+        "declared_dynamics_model": declared or None,
+        "dataset_path": str(dataset_path),
+        "actuator_tau": float(info.tau),
+        "rotor_yaw_sign": (
+            float(dataset_metadata["rotor_yaw_sign"])
+            if "rotor_yaw_sign" in dataset_metadata else None
+        ),
+        "validated_constants": validated_constants,
+    }
+    return dict(_configured_dynamics)
+
+
+def configured_dynamics_metadata() -> dict[str, object]:
+    """Describe the active simulator dynamics for result metadata."""
+    if _configured_dynamics is not None:
+        return dict(_configured_dynamics)
+    info = get_dynamics_info()
+    return {
+        "model": info.name,
+        "description": info.description,
+        "selection_source": "default",
+        "declared_dynamics_model": None,
+        "dataset_path": None,
+        "actuator_tau": float(info.tau),
+        "rotor_yaw_sign": None,
+        "validated_constants": {},
+    }
 
 
 def integrate_state(method: str,
@@ -136,20 +225,23 @@ def integrate_state(method: str,
                     action: np.ndarray,
                     dt: float,
                     prev_deriv: np.ndarray | None = None,
-                    implicit_iters: int = 5) -> tuple[np.ndarray, np.ndarray]:
+                    implicit_iters: int = 5,
+                    derivative_fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+                    ) -> tuple[np.ndarray, np.ndarray]:
     # Each simulator script can choose the integrator through YAML without
     # having to duplicate the discretization implementation.
     method = method.lower()
-    deriv = dynamics(state, action)
+    derivative = dynamics if derivative_fn is None else derivative_fn
+    deriv = derivative(state, action)
 
     if method in {"explicit", "euler"}:
         return state + dt * deriv, deriv
 
     if method == "rk4":
         k1 = deriv
-        k2 = dynamics(state + 0.5 * dt * k1, action)
-        k3 = dynamics(state + 0.5 * dt * k2, action)
-        k4 = dynamics(state + dt * k3, action)
+        k2 = derivative(state + 0.5 * dt * k1, action)
+        k3 = derivative(state + 0.5 * dt * k2, action)
+        k4 = derivative(state + dt * k3, action)
         return state + (dt / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4), deriv
 
     if method == "adams-bashforth":
@@ -161,12 +253,12 @@ def integrate_state(method: str,
         if prev_deriv is None:
             return state + dt * deriv, deriv
         predictor = state + dt * (1.5 * deriv - 0.5 * prev_deriv)
-        return state + 0.5 * dt * (dynamics(predictor, action) + deriv), deriv
+        return state + 0.5 * dt * (derivative(predictor, action) + deriv), deriv
 
     if method == "implicit":
         next_state = state.copy()
         for _ in range(max(1, int(implicit_iters))):
-            next_state = state + dt * dynamics(next_state, action)
+            next_state = state + dt * derivative(next_state, action)
         return next_state, deriv
 
     raise ValueError(
@@ -218,23 +310,39 @@ def state_from_input_features(values: np.ndarray, input_labels: list[str]) -> np
     return state
 
 
-def normalize_input(values: np.ndarray, input_labels: list[str]) -> np.ndarray:
+def normalize_input(values: np.ndarray,
+                    input_labels: list[str],
+                    normalization_dataset_path: str | None = None) -> np.ndarray:
     """Normalize simulator inputs with the same bounds used for training data."""
-    global_min, global_max = get_norm_vectors(input_labels)
+    global_min, global_max = get_norm_vectors(
+        input_labels,
+        dataset_path=normalization_dataset_path,
+    )
     global_min = global_min.reshape(-1)
     global_max = global_max.reshape(-1)
     return (values - global_min) / (global_max - global_min + 1e-10)
 
 
-def build_normalized_window(state: np.ndarray, input_labels: list[str], seq_len: int) -> np.ndarray:
+def build_normalized_window(state: np.ndarray,
+                            input_labels: list[str],
+                            seq_len: int,
+                            normalization_dataset_path: str | None = None) -> np.ndarray:
     """Create the initial normalized history window for sequence models."""
-    obs = normalize_input(build_input_vector(state, input_labels), input_labels)
+    obs = normalize_input(
+        build_input_vector(state, input_labels), input_labels, normalization_dataset_path
+    )
     return np.repeat(obs[np.newaxis, :], repeats=max(1, seq_len), axis=0)
 
 
-def update_observation_window(window: np.ndarray, state: np.ndarray, input_labels: list[str], seq_len: int) -> np.ndarray:
+def update_observation_window(window: np.ndarray,
+                              state: np.ndarray,
+                              input_labels: list[str],
+                              seq_len: int,
+                              normalization_dataset_path: str | None = None) -> np.ndarray:
     """Append a newly simulated state to the rolling observation history."""
-    new_obs = normalize_input(build_input_vector(state, input_labels), input_labels)
+    new_obs = normalize_input(
+        build_input_vector(state, input_labels), input_labels, normalization_dataset_path
+    )
     if seq_len <= 1:
         return new_obs[np.newaxis, :]
     return np.concatenate([window[-(seq_len - 1):], new_obs[np.newaxis, :]], axis=0)
@@ -251,6 +359,7 @@ def make_model_observation(window: np.ndarray, use_sequencing: bool, device: tor
 
 def build_lightning_model(config_model: dict, checkpoint_path: str | None, project_root, device: torch.device):
     """Rebuild a controller and optionally load its checkpoint weights."""
+    configure_dynamics_from_config(config_model, project_root)
     input_dim, output_dim = dataset_dims(config_model)
     network = build_controller_network(config_model, input_dim, output_dim)
     model = Lightning_Model(network, config_model)
@@ -275,12 +384,22 @@ def rollout_controller(model,
                        force_timespans: bool = False,
                        integration_method: str = "explicit",
                        implicit_iters: int = 5,
+                       normalization_dataset_path: str | None = None,
                        stop_fn: Callable[[np.ndarray, int], bool] | None = None) -> tuple[np.ndarray, np.ndarray]:
     # The rollout helper is shared by all simulator entrypoints so recurrent
     # state handling and observation-window updates stay identical everywhere.
+    model_config = getattr(model, "config", {})
+    if model_config:
+        configure_dynamics_from_config(model_config, Path(__file__).resolve().parents[1])
     base_labels = input_labels_without_time(input_labels)
     state = np.asarray(initial_state, dtype=np.float64).copy()
-    window = np.array(initial_window, copy=True) if initial_window is not None else build_normalized_window(state, base_labels, seq_len)
+    window = (
+        np.array(initial_window, copy=True)
+        if initial_window is not None
+        else build_normalized_window(
+            state, base_labels, seq_len, normalization_dataset_path
+        )
+    )
     dt_tensor = None
     if force_timespans or getattr(model, "with_time", False):
         dt_tensor = torch.tensor(dt, dtype=torch.float32, device=device).reshape(1, 1, 1)
@@ -308,13 +427,16 @@ def rollout_controller(model,
         actions.append(action)
         if stop_fn is not None and stop_fn(state, step_idx + 1):
             break
-        window = update_observation_window(window, state, base_labels, seq_len)
+        window = update_observation_window(
+            window, state, base_labels, seq_len, normalization_dataset_path
+        )
 
     return np.asarray(states), np.asarray(actions)
 
 
 def generate_starting_conditions(n_conditions: int, seed: int = 42) -> np.ndarray:
     """Sample randomized but physically plausible landing start conditions."""
+    dynamics_info = get_dynamics_info()
     rng = np.random.default_rng(seed)
     starts = np.zeros((n_conditions, 19), dtype=np.float64)
     starts[:, 0:2] = rng.choice([-1, 1], size=(n_conditions, 2)) * rng.uniform(1.0, 5.0, size=(n_conditions, 2))
@@ -324,5 +446,5 @@ def generate_starting_conditions(n_conditions: int, seed: int = 42) -> np.ndarra
     starts[:, 8] = rng.uniform(-np.pi, np.pi, size=n_conditions)
     starts[:, 9:12] = rng.uniform(-1.0, 1.0, size=(n_conditions, 3))
     starts[:, 12:15] = rng.uniform(-0.01, 0.01, size=(n_conditions, 3))
-    starts[:, 15:19] = (OMEGA_MAX + OMEGA_MIN) / 2.0
+    starts[:, 15:19] = dynamics_info.omega_mid
     return starts

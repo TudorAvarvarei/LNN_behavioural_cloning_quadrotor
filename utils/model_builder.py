@@ -18,7 +18,7 @@ import torch
 
 from .feedforward import FeedForwardSequenceController
 from .liquid_networks import CFC, LTC, ConvCfC, MLPCfC
-from .standard_networks import CTRNN, GRU, LSTM, SimpleRNN
+from .standard_networks import CTRNN, GRU, LSTM, LegacyCTRNN, SimpleRNN
 
 
 WIDTH_VARIANTS = {
@@ -133,7 +133,22 @@ def build_recurrent_module(model_cfg: dict, input_size: int, output_size: int, s
         return SimpleRNN(input_dim=input_size, hidden_dim=hidden_units, output_dim=output_size)
 
     if model_type == "ctrnn":
-        return CTRNN(input_dim=input_size, hidden_dim=hidden_units, output_dim=output_size)
+        dynamics_version = str(model_cfg.get("dynamics_version", "v2")).lower()
+        if dynamics_version in {"legacy", "legacy_reset_state_v1", "v1"}:
+            return LegacyCTRNN(
+                input_dim=input_size,
+                hidden_dim=hidden_units,
+                output_dim=output_size,
+            )
+        if dynamics_version not in {"v2", "2"}:
+            raise ValueError(f"Unsupported CT-RNN dynamics_version '{dynamics_version}'.")
+        return CTRNN(
+            input_dim=input_size,
+            hidden_dim=hidden_units,
+            output_dim=output_size,
+            time_constant=float(model_cfg.get("time_constant", 0.1)),
+            default_dt=float(model_cfg.get("default_dt", 0.01)),
+        )
 
     if model_type == "gru":
         return GRU(input_dim=input_size, hidden_dim=hidden_units, output_dim=output_size)
@@ -165,6 +180,7 @@ def build_controller_network(config: dict, input_dim: int, output_dim: int) -> t
     Supported knobs:
     - `model.type`: cfc, ltc, ncp, ctrnn, simplernn, gru, lstm, mlp
     - `model.no_neurons_layer`: recurrent hidden size
+    - `model.dynamics_version`: v2, or legacy_reset_state_v1 for old CT-RNN checkpoints
     - `model.cfc_mode`: default, pure, no_gate
     - `model.ncp.*`: NCP wiring sizes and fan-in/fan-out
     - `model.backbone_units`, `model.backbone_layers`, `model.backbone_dropout`

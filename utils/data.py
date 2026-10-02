@@ -15,7 +15,7 @@ import torch
 import os
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
-from utils.normalization_limits import get_normalization_limits
+from .normalization_limits import get_normalization_limits
 
 
 def expand_feature_labels(labels):
@@ -92,6 +92,10 @@ def get_norm_vectors(labels, bebop_model=None, dataset_path=None):
         global_min (np.ndarray): Min values reshaped for broadcasting.
         global_max (np.ndarray): Max values reshaped for broadcasting.
     """
+    if dataset_path is not None and not os.path.isabs(dataset_path):
+        cwd_candidate = os.path.abspath(dataset_path)
+        package_candidate = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', dataset_path))
+        dataset_path = cwd_candidate if os.path.exists(cwd_candidate) else package_candidate
     limits = get_normalization_limits(model_name=bebop_model, dataset_path=dataset_path, input_labels=labels)
     global_min_dict = limits['GLOBAL_MIN']
     global_max_dict = limits['GLOBAL_MAX']
@@ -130,7 +134,8 @@ def get_data(input_labels,
              normalized=True,
              with_noise=False,
              with_bias=False,
-             bebop_model=None):
+             bebop_model=None,
+             normalization_dataset_path=None):
     """
     Load and preprocess specified trajectories from a .npz dataset file.
 
@@ -147,7 +152,10 @@ def get_data(input_labels,
         path (str): The dataset path where the values can be taken from as .npz format.
         starting_trajectory (int): The trajectory index where to start taking data from.
         desired_trajectories (int): The number of consecutive trajectories to be processed.
-        normalized (bool): If normalised is necessary, use this
+        normalized (bool): If normalisation is necessary, use this.
+        normalization_dataset_path (str): Dataset whose min/max bounds should
+            be used. Defaults to ``path``. Pass the training dataset here when
+            loading validation or test data.
 
     Returns:
         reduced_array_input  (np.ndarray): Shape (T_selected, features, timesteps).
@@ -155,7 +163,8 @@ def get_data(input_labels,
     """
     # Determine absolute file path
     cur_path = os.path.dirname(__file__)
-    dataset_path = os.path.join(cur_path, '..', path)
+    dataset_path = path if os.path.isabs(path) else os.path.join(cur_path, '..', path)
+    dataset_path = os.path.abspath(dataset_path)
 
     # Load data from .npz file
     print('loading dataset...')
@@ -200,7 +209,6 @@ def get_data(input_labels,
         for i in range(4):
             dataset_output[f'u{i+1}'] = u_array[:, :, i]
 
-    del u_array, omega_array
     # Build time-step or delta-time arrays based on the dataset to be used
     if 't' in input_labels:
         max_time = dataset_input['t'].max(axis=1)
@@ -226,10 +234,10 @@ def get_data(input_labels,
 
     # Stack all features into arrays: (samples, features, timesteps)
     reduced_array_input = np.stack(list(dataset_input.values()), axis=1)
-    # del dataset_input
+    del dataset_input
 
     reduced_array_output = np.stack(list(dataset_output.values()), axis=1)
-    # del dataset_output
+    del dataset_output
 
     # Select subset of trajectories for training/analysis
     reduced_array_input = reduced_array_input[starting_trajectory:(starting_trajectory + desired_trajectories)]
@@ -242,7 +250,14 @@ def get_data(input_labels,
 
     # Normalize features to [0,1] range if requested
     if normalized:
-        global_min, global_max = get_norm_vectors(input_labels, bebop_model=bebop_model, dataset_path=dataset_path)
+        norm_path = normalization_dataset_path or dataset_path
+        if not os.path.isabs(norm_path):
+            norm_path = os.path.abspath(os.path.join(cur_path, '..', norm_path))
+        global_min, global_max = get_norm_vectors(
+            input_labels,
+            bebop_model=bebop_model,
+            dataset_path=norm_path,
+        )
         reduced_array_input = (reduced_array_input - global_min) / (global_max - global_min + 1e-10)
 
     if with_noise:

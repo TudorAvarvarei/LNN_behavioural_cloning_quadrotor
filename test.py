@@ -16,7 +16,10 @@ import time
 from pathlib import Path
 from typing import Iterable
 
-import lightning as L
+try:
+    import lightning as L
+except ImportError:
+    import pytorch_lightning as L
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -46,6 +49,7 @@ def _prepare_arrays(config_model: dict, config_test: dict) -> tuple[np.ndarray, 
         starting_trajectory=starting_trajectory,
         desired_trajectories=desired_trajectories,
         normalized=config_model["dataset"].get("normalized", True),
+        normalization_dataset_path=config_model["dataset"].get("normalization_dataset_path", config_model["dataset"]["train_path"]),
     )
 
     if config_model.get("sequencing", {}).get("value", False):

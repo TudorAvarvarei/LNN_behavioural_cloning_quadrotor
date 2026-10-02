@@ -1,8 +1,8 @@
-model_path: "conv_cfc_default_n64_bebop2_epoch=19_val_loss=0.000098.ckpt"  # Saved checkpoint/config stem from training
+model_path: "MODEL.ckpt"  # Replace with a checkpoint in checkpoints/.
 
 dataset:  # Test dataset selection
   desired_trajectories: 1
-  test_path: ../Simulation/datasets/hover_dataset_test_bebop2_corrected.npz
+  test_path: datasets/hover_dataset_test_correct_yaw_tau_006.npz
 
 trajectory_plotter: true  # Plot the first trajectory after evaluation
 sensitivity_analysis: true  # Evaluate the whole test set instead of a single random subset

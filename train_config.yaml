@@ -1,3 +1,8 @@
+# Experiment controls. Change these fields between runs, then launch with:
+#   python train.py
+experiment_id: cfc_bebop2_seed42
+frontend: conv       # conv | mlp | none
+
 training:  # Lightning training hyperparameters
   max_epochs: 20
   lr: 0.001
@@ -5,43 +10,61 @@ training:  # Lightning training hyperparameters
   seed: 42
   wandb_project: Autonomous-Quadrotor-Training
 
+# Selection is by complete trajectories before sequence-window construction.
+sample_efficiency:
+  enabled: false
+  fraction: 1.0
+  seed: 43
+
+# Optional exact-weight initialization for transfer learning. The source and
+# target architectures must have identical parameter names and tensor shapes.
+transfer:
+  initialization_checkpoint: null
+  initialization_source: scratch
+  fine_tuning_epochs: null
+
 dataset:  # Dataset labels and preprocessing flags
   input_labels: [dx, dy, dz, vx, vy, vz, phi, theta, psi, p, q, r, Mx_ext, My_ext, Mz_ext, omega, dt]
   output_labels: [u]
-  train_path: ../Simulation/datasets/hover_dataset_train_bebop2_corrected_sign.npz
-  val_path: ../Simulation/datasets/hover_dataset_val_bebop2_corrected_sign.npz
+  train_path: datasets/hover_dataset_train_correct_yaw_tau_006.npz
+  val_path: datasets/hover_dataset_val_correct_yaw_tau_006.npz
+  test_path: datasets/hover_dataset_test_correct_yaw_tau_006.npz
+  normalization_dataset_path: datasets/hover_dataset_correct_yaw_tau_006.npz
   bebop_model: 'bebop2'  # Select 'bebop1' for the original limits or 'bebop2' to derive limits from the chosen dataset
+  # Min/max bounds are derived from train_path and reused for validation/test/simulation.
+  # Set normalization_dataset_path only if the reference normalization dataset differs.
+  expected_tau: 0.06
+  expected_rotor_yaw_sign: 1.0
   normalized: true
   with_noise: false
   with_bias: false
-  with_delay: true
+  with_delay: false
   delay_steps: 1
+  dt_input: true
 
 train_ablation:  # Training-time feature removal; persisted into saved configs/checkpoint names
   enabled: false
   remove_feature_groups: []  # Example: [velocity]
   remove_features: []  # Example: [phi, theta]
 
-mlp_block:  # Optional feature MLP before the recurrent controller
-  value: false
-  no_layers: [64, 128, 128, 256]
+mlp_block:  # Used when frontend: mlp
+  # Four linear layers; parameter-matched to the base convolutional frontend.
+  no_layers: [128, 256, 488, 256]
 
-conv_block:  # Optional convolutional feature extractor
-  value: true
+conv_block:  # Used when frontend: conv
   output_dim: 256
 
-sequencing:  # Sliding-window extraction for history-based models
-  value: true
+sequencing:  # value is derived automatically from frontend
   seq_len: 1
 
 dataloader:  # Shared loader settings for train/validation
-  batch_size: 32
+  batch_size: 8
   num_workers: 8
   pin_memory: false
   drop_last: true
 
 model:  # Core controller definition
-  type: ltc          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
+  type: cfc          # cfc | ltc | ncp | ctrnn | simplernn | gru | lstm | mlp
   no_neurons_layer: 64
   ode_unfolds: 6
   cfc_mode: default  # default | pure | no_gate

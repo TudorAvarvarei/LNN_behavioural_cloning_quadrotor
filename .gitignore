@@ -1,8 +1,61 @@
-datasets/
+# Python caches and local environments
 __pycache__/
-<<<<<<< HEAD
-Gustavo/
-=======
->>>>>>> a0135b5c66c943e5f6f3f5fba01e468797bf14a9
-checkpoints/
-configs/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+.env
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
+
+# Generated datasets, trained models, and experiment outputs
+/datasets/*
+!/datasets/README.md
+/checkpoints/*
+!/checkpoints/README.md
+/rl/checkpoints/*
+!/rl/checkpoints/README.md
+/configs/*
+!/configs/README.md
+/lightning_logs/
+/experiments/
+/results/
+/rl/results/
+/runs/
+/rl/runs/
+/logs/
+/organized_plots/
+wandb/
+
+# Local orchestration and machine-specific experiment launchers
+*.sh
+/ANALYSIS.md
+/bc_policy.py
+/drone_ppo_bebop2.py
+/envs/
+/legacy_ppo/
+/rl/requirements.txt
+
+# Keep only the minimal BC command-line interface needed to reproduce the
+# reported evaluations and internal analyses. All campaign compilers, plotting
+# wrappers, duplicate RL entry points, and local rescoring helpers stay local.
+/scripts/*.py
+!/scripts/__init__.py
+!/scripts/evaluate_bc.py
+!/scripts/analyze_recurrent.py
+!/scripts/analyze_memory_timescales.py
+!/scripts/analyze_stability.py
+!/scripts/evaluate_sample_efficiency.py
+/tests/test_recalculate_success_rates.py
+/analysis/hover_energy.py
+/tests/test_hover_energy.py
+
+# Machine-specific RL paper assembly/checkpoint-selection utilities.
+/rl/scripts/build_article_handoff.py
+/rl/scripts/select_best_ltc_checkpoints.py
+/rl/selected_learning_checkpoints.txt

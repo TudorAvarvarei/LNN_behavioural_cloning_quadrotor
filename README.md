@@ -1,273 +1,205 @@
-# LNN_SL_quadrotor_training
+# Liquid neural networks for direct quadrotor control
 
-This folder contains the supervised-learning pipeline for the quadrotor controller experiments. It is organized so the same saved configuration can be reused across:
+This repository contains the Bebop~2 direct state-to-motor control experiments
+for behavioral cloning (BC) and reinforcement learning (RL). It compares MLP,
+RNN, CT-RNN, CfC, and LTC controllers and provides common evaluation tools for
+nominal performance, timing, plant mismatch, observation corruption,
+perturbations, recurrent-state resets, and recurrent-state analysis.
 
-- training
-- checkpoint reconstruction
-- offline testing
-- automated feature ablations
-- closed-loop simulation from datasets
-- random-start robustness simulation
-- race-track style gate simulation
+The public interface is Python-based. Local shell campaigns, generated result
+trees, training logs, and machine-specific checkpoint-selection utilities are
+intentionally excluded from version control.
 
-## Layout
+## Reproducibility scope
 
-- [train.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/train.py)
-  Main training entrypoint. Reads `train_config.yaml`, builds the requested model, trains it, and writes:
-  - a checkpoint into `checkpoints/`
-  - a resolved copy of the config into `configs/`
+There are two distinct reproducibility targets:
 
-- [test.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/test.py)
-  Evaluation entrypoint. Rebuilds the model from the saved YAML, runs the test set, and optionally performs automated feature ablations.
+1. **Retraining and reevaluation.** The source code, configuration templates,
+   simulators, metrics, and unit tests in this repository are sufficient once
+   the BC dataset has been downloaded.
+2. **Exact paper numbers.** These additionally require the released BC dataset,
+   the selected BC and RL checkpoints, and their resolved YAML/metadata files.
+   These binary artifacts are too large for Git and should be distributed in a
+   versioned release or archival record with checksums.
 
-- [Simulator_start_dataset.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/Simulator_start_dataset.py)
-  Initializes the simulator from states taken directly from the dataset and compares simulated closed-loop rollouts against reference commands/energy.
+Extract the external artifact bundle into the repository so it has this layout:
 
-- [Simulator_random_start.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/Simulator_random_start.py)
-  Samples random physically plausible initial states and measures convergence, energy, and time-to-target.
+```text
+datasets/
+  hover_dataset_correct_yaw_tau_006.npz
+  hover_dataset_train_correct_yaw_tau_006.npz
+  hover_dataset_val_correct_yaw_tau_006.npz
+  hover_dataset_test_correct_yaw_tau_006.npz
+checkpoints/
+  <BC .ckpt files>
+configs/
+  <resolved YAML paired with each BC checkpoint>
+rl/checkpoints/
+  <RL .zip files>
+```
 
-- [Simulator_race_drone.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/Simulator_race_drone.py)
-  Re-centers the drone around successive gates and evaluates repeated gate-passing behavior.
+The archive URL/DOI and its SHA-256 manifest should be added here before the
+public release. Do not commit the binary artifacts directly.
 
-- [utils/model_builder.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/utils/model_builder.py)
-  Centralized architecture factory used by all scripts. This is the main place where model type, width scaling, preprocessing blocks, and CfC/LTC options are interpreted.
+## Installation
 
-- [utils/quadrotor_sim.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/utils/quadrotor_sim.py)
-  Shared simulation code:
-  - state transforms
-  - continuous-time dynamics
-  - numerical integration
-  - observation window management
-  - checkpoint-backed controller rollout
-
-- [utils/ablation.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/utils/ablation.py)
-  Feature-group masking for automated testing ablations.
-
-- [utils/feedforward.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/utils/feedforward.py)
-  Plain MLP baseline, wrapped to match the same sequence interface as the recurrent models.
-
-- [utils/data.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/utils/data.py)
-  Dataset loading, normalization-vector construction, feature expansion, and sliding-window generation.
-
-- [utils/lightning.py](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/utils/lightning.py)
-  Shared Lightning wrapper used by training and test-time checkpoint execution.
-
-## Main Workflow
-
-### 1. Training
-
-Edit [train_config.yaml](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/train_config.yaml), then run:
+Python 3.12 is the tested version; Python 3.9 or newer is required.
 
 ```bash
-python3 LNN_SL_quadrotor_training/train.py
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-Outputs:
+For a CUDA installation, install the appropriate PyTorch build for the target
+system before installing the remaining dependencies.
 
-- `LNN_SL_quadrotor_training/checkpoints/<checkpoint>.ckpt`
-- `LNN_SL_quadrotor_training/configs/<checkpoint>.yaml`
-
-The saved YAML is important because test/simulators rebuild the exact same architecture from it.
-
-### 2. Testing
-
-Set `model_path` in [test_config.yaml](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/test_config.yaml) to the checkpoint stem, then run:
+Run all commands below from the repository root. Validate the installation with:
 
 ```bash
-python3 LNN_SL_quadrotor_training/test.py
+python -m pytest -q tests rl/tests
 ```
 
-Optional plot:
+## Repository layout
+
+```text
+analysis/          Shared BC metrics, rollouts, interventions, and statistics
+rl/                RL environments, policies, training, and evaluation
+scripts/           Minimal BC evaluator and reported internal analyses
+tests/, rl/tests/  Unit tests for metrics, timing, and interventions
+utils/             BC models, data loading, and Bebop~2 dynamics
+train.py           BC training entry point
+test.py            Dataset-level BC evaluation entry point
+Simulator_*.py     Standalone dataset, random-start, and race simulations
+train_config.yaml  Portable BC training template
+test_config.yaml   Standalone dataset-test configuration
+simulator_config.yaml  Standalone simulator configuration
+```
+
+Generated datasets, checkpoints, results, logs, and videos are ignored. The
+standalone test and simulator entry points remain available, while reproducible
+paper evaluation uses `scripts/evaluate_bc.py` and the commands documented
+below.
+
+## Behavioral cloning
+
+### Training
+
+Edit `train_config.yaml`, then run:
 
 ```bash
-python3 LNN_SL_quadrotor_training/test.py --plot
+python train.py --config train_config.yaml
 ```
 
-### 3. Simulators
+The five paper families use the following key settings:
 
-Set `model_path` in [simulator_config.yaml](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/simulator_config.yaml), then choose one:
+| Model | `frontend` | `model.type` | `dataset.dt_input` | batch size |
+| --- | --- | --- | --- | ---: |
+| MLP | `none` | `mlp` | `false` | 256 |
+| RNN | `conv` | `simplernn` | `true` | 8 |
+| CT-RNN | `conv` | `ctrnn` | `true` | 8 |
+| CfC | `conv` | `cfc` | `true` | 8 |
+| LTC | `conv` | `ltc` | `true` | 8 |
+
+All recurrent models use 64 hidden units. The CT-RNN uses
+`time_constant: 0.1`, `default_dt: 0.01`, and the physical consecutive-sample
+spacing from the dataset. CfC and LTC use the original `ncps` implementations;
+LTC uses six ODE unfolds. Training uses seed 42, 20 epochs, Adam with learning
+rate `1e-3`, and the complete training split. Each trained checkpoint is saved
+with its fully resolved YAML; keep these files paired.
+
+### Nominal evaluation
+
+The paper uses 100 closed-loop episodes, an 8 s horizon, a 10 ms controller
+period, a maximum 2.5 ms physics substep, and first entry into the hover region
+(`dwell-time=0`) as success:
 
 ```bash
-python3 LNN_SL_quadrotor_training/Simulator_start_dataset.py
-python3 LNN_SL_quadrotor_training/Simulator_random_start.py
-python3 LNN_SL_quadrotor_training/Simulator_race_drone.py
+python scripts/evaluate_bc.py \
+  --checkpoint checkpoints/MODEL.ckpt \
+  --config configs/MODEL.yaml \
+  --label MODEL \
+  --episodes 100 \
+  --seed 42 \
+  --duration 8 \
+  --dt 0.01 \
+  --integration-dt 0.0025 \
+  --dwell-time 0 \
+  --mode both \
+  --output-dir results/bc_nominal
 ```
 
-## Supported Model Options
+The output contains per-episode data, aggregate metrics, metadata, and saved
+trajectories. MEC is computed from the applied motor-command fractions. Keep
+failed trajectories when comparing conditions so effort is not conditioned on
+success alone.
 
-The primary architecture switch lives in `train_config.yaml -> model.type`.
+### Robustness interventions
 
-Supported values:
+The same evaluator produces every BC robustness condition. For example, the
+matched 5 ms timing condition is:
 
-- `cfc`
-- `ltc`
-- `ncp`
-- `ctrnn`
-- `simplernn`
-- `gru`
-- `lstm`
-- `mlp`
-
-### CfC-specific options
-
-When `model.type: cfc`, the following are used:
-
-- `model.cfc_mode`
-  Values: `default`, `pure`, `no_gate`
-
-- `model.backbone_units`
-- `model.backbone_layers`
-- `model.backbone_dropout`
-
-### NCP-specific options
-
-When `model.type: ncp`, the following are used:
-
-- `model.ncp.inter_neurons`
-- `model.ncp.command_neurons`
-- `model.ncp.sensory_fanout`
-- `model.ncp.inter_fanout`
-- `model.ncp.recurrent_command_synapses`
-- `model.ncp.motor_fanin`
-
-The refactored pipeline builds NCP controllers as `CfC` models with an
-`ncps.wirings.NCP(...)` wiring.
-
-### Global network scaling
-
-Use:
-
-- `model.scale_factor`
-
-This scales:
-
-- recurrent hidden width
-- CfC backbone width
-- MLP preprocessing widths
-- feedforward hidden widths
-- convolution output width
-
-### Recurrent neuron count
-
-Use:
-
-- `model.no_neurons_layer`
-
-This controls the hidden width for recurrent backbones.
-
-### Feedforward / NN baseline
-
-To use a plain non-recurrent controller:
-
-```yaml
-model:
-  type: mlp
-  hidden_layers: [128, 128]
-  activation: relu
+```bash
+python scripts/evaluate_bc.py \
+  --checkpoint checkpoints/MODEL.ckpt --config configs/MODEL.yaml \
+  --label MODEL --mode closed-loop --episodes 100 --seed 42 --duration 8 \
+  --dt 0.005 \
+  --integration-dt 0.0025 --model-timespan-mode matched \
+  --dwell-time 0 --output-dir results/bc_timing/matched_5ms
 ```
 
-This follows the same train/test/simulator path as the recurrent models.
+Repeat with `--dt 0.01` and `--dt 0.02`; use
+`--model-timespan-mode nominal --nominal-model-dt 0.01` for fixed model time.
+A 10% plant-mismatch condition is generated with:
 
-## Preprocessing Blocks
-
-### Convolutional preprocessing
-
-Use:
-
-```yaml
-conv_block:
-  value: true
-  output_dim: 256
+```bash
+python scripts/evaluate_bc.py \
+  --checkpoint checkpoints/MODEL.ckpt --config configs/MODEL.yaml \
+  --label MODEL --mode closed-loop --dynamics-randomization 0.1 \
+  --fixed-aerodynamics \
+  --episodes 100 --seed 42 --duration 8 --integration-dt 0.0025 --dwell-time 0 \
+  --output-dir results/bc_plant_mismatch/plant_10
 ```
 
-This requires sequencing:
+Repeat with `--dynamics-randomization 0` and `0.2` for the nominal and 20%
+conditions. Identical seeds give the same initial-condition set across calls.
 
-```yaml
-sequencing:
-  value: true
-  seq_len: 1
+The remaining interventions are options of the same nominal collector:
+
+```text
+Periodic reset:  --memory-reset-interval K
+Rate bias:       --observation-bias 0.1 --bias-features p,q,r
+Rate noise:      --observation-noise 0.1 --noise-features p,q,r
+Velocity event:  --perturb-velocity 1,0,0 --perturb-after-hover
+Record state:    --record-hidden --record-internal
 ```
 
-### MLP preprocessing
+Use a separate output directory for every condition and keep the seed,
+duration, and integration settings fixed. `evaluate_bc.py` directly applies
+the first-entry success rule when `--dwell-time 0` and records success and
+full-trajectory MEC for every episode; no separate rescoring script is required
+for newly generated results. Add `--plot` when figures are needed.
 
-Use:
+## Reinforcement learning
 
-```yaml
-mlp_block:
-  value: true
-  no_layers: [64, 128, 256]
-```
+RL training and evaluation are documented in [`rl/README.md`](rl/README.md).
+The public workflow uses `python -m rl.drone_ppo_bebop2` for training and
+`python -m rl.scripts.evaluate_models` or
+`python -m rl.scripts.evaluate_robustness` for evaluation.
 
-This inserts an MLP feature extractor before the recurrent core.
+## Recurrent and liquid analysis
 
-## Automated Ablation Testing
+See [`analysis/README.md`](analysis/README.md) for hidden-state recording,
+linear probes, recovery alignment, local stability, liquid-signal freezing,
+and matched reset/bias/noise interventions. These analyses consume the result
+bundles produced by the BC and RL collectors; they do not modify controller
+training or simulator dynamics.
 
-Ablation is configured in [test_config.yaml](/mnt/c/users/tmavarva/documents/thesis/autonomous_landing_tudor_2/LNN_SL_quadrotor_training/test_config.yaml):
+## What belongs in the public repository
 
-```yaml
-ablation:
-  enabled: true
-  fill_value: 0.0
-  feature_sets:
-    position: [dx, dy, dz]
-    velocity: [vx, vy, vz]
-    attitude: [phi, theta, psi]
-```
-
-For each named group:
-
-- the matching feature indices are resolved from the configured input label order
-- the input tensor is copied
-- those channels are replaced with `fill_value`
-- the test evaluation is rerun
-
-## Configuration Files
-
-### `train_config.yaml`
-
-Controls:
-
-- dataset labels and paths
-- dataloader settings
-- sequencing
-- optional preprocessing blocks
-- model family and hyperparameters
-- scaling
-- logging
-
-### `test_config.yaml`
-
-Controls:
-
-- which saved model to load
-- which test dataset to evaluate
-- whether to run ablations
-- plotting toggle
-
-### `simulator_config.yaml`
-
-Controls:
-
-- which saved model to load
-- which simulation horizon and timestep to use
-- which integration method to use
-- convergence thresholds
-- random-start simulation count
-
-## Notes On Legacy Files
-
-This refactor focuses on the main supervised-learning path. Older side scripts such as:
-
-- `*_NN.py`
-- `Simulator_start_dataset_model_comparison.py`
-- `test_NN.py`
-
-were left as legacy utilities and were not migrated onto the new shared helper stack.
-
-## Typical Usage Pattern
-
-1. Train with `train.py`.
-2. Copy the resulting checkpoint stem.
-3. Put that stem into `test_config.yaml` and/or `simulator_config.yaml`.
-4. Run `test.py` for baseline and ablation metrics.
-5. Run one or more simulator scripts for closed-loop behavior checks.
+Keep source code, portable YAML templates, documentation, dependency files, and
+unit tests. Publish large datasets and selected checkpoints separately with a
+checksum manifest. Do not publish caches, full result trees, TensorBoard runs,
+logs, exploratory checkpoints/configs, local shell launchers, or scripts whose
+only purpose is assembling one machine's paper directory.

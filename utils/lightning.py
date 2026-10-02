@@ -22,11 +22,15 @@ Key Functionality:
 
 import torch
 import torch.nn as nn
-import lightning as L  # PyTorch Lightning core API
+try:
+    import lightning as L  # PyTorch Lightning core API
+except ImportError:  # Compatibility with environments installing the legacy package name.
+    import pytorch_lightning as L
 import numpy as np
 import time
-import utils.normalization_limits as norm  # physical constants
-from utils.data import get_norm_vectors  # normalization helper
+from . import normalization_limits as norm  # physical constants
+from .data import get_norm_vectors  # normalization helper
+from .time_processing import call_with_timespans, split_time_channel
 
 class Lightning_Model(L.LightningModule):
     """
@@ -60,16 +64,21 @@ class Lightning_Model(L.LightningModule):
         self.with_time = (('t' in config['dataset']['input_labels'])
                           or ('dt' in config['dataset']['input_labels']))
         # Precompute normalization bounds
-        self.global_min, self.global_max = get_norm_vectors(config['dataset']['input_labels'])
+        self.global_min, self.global_max = get_norm_vectors(
+            config['dataset']['input_labels'],
+            bebop_model=config['dataset'].get('bebop_model', 'bebop2'),
+            dataset_path=config['dataset'].get(
+                'normalization_dataset_path', config['dataset'].get('train_path')
+            ),
+        )
         self.global_min, self.global_max = torch.tensor(self.global_min), torch.tensor(self.global_max)
         self.global_min, self.global_max = self.global_min.permute(0, 2, 1), self.global_max.permute(0, 2, 1)
 
     def forward(self, x, hx=None, timespans=None):
         # Separate time channel if present
         if self.with_time and timespans is None:
-            timespans = x[:, :, -1:]
-            x = x[:, :, :-1]
-        return self.model(x, hx, timespans)
+            x, timespans = self._split_time_channel(x)
+        return call_with_timespans(self.model, x, hx=hx, timespans=timespans)
 
     def configure_optimizers(self):
         # Use Adam optimizer with validation-loss plateau scheduling.
@@ -101,18 +110,12 @@ class Lightning_Model(L.LightningModule):
 
         Training, validation, and testing all consume the same `(x, timespans)`
         representation so there is only one place that needs to understand how
-        time is packed into the dataset tensors.
+        time is packed into the dataset tensors. The data loader has already
+        converted the original collocation-grid `dt` to the elapsed time between
+        consecutive recurrent samples, so model-specific rescaling here would
+        make training and explicit-timespan rollout disagree.
         """
-        if not self.with_time:
-            return x, None
-
-        if x.ndim == 3:
-            return x[:, :, :-1], x[:, :, -1:]
-
-        if x.ndim == 4:
-            return x[:, :, :, :-1], x[:, :, :, -1:]
-
-        raise ValueError(f"Unsupported input rank for time splitting: {x.shape}")
+        return split_time_channel(x, self.with_time)
 
     def _unwrap_model_output(self, output):
         """
@@ -129,13 +132,15 @@ class Lightning_Model(L.LightningModule):
         input preparation and output unwrapping as the batch path.
         """
         if not stepwise:
-            return self._unwrap_model_output(self.model(x, timespans=timespans))
+            return self._unwrap_model_output(call_with_timespans(self.model, x, timespans=timespans))
 
         hidden_state = None
         predictions = []
         for i in range(x.shape[1]):
             step_timespans = None if timespans is None else timespans[:, i:(i + 1), ...]
-            output = self.model(x[:, i:(i + 1), ...], hx=hidden_state, timespans=step_timespans)
+            output = call_with_timespans(
+                self.model, x[:, i:(i + 1), ...], hx=hidden_state, timespans=step_timespans
+            )
             y_hat = self._unwrap_model_output(output)
             hidden_state = output[1] if isinstance(output, tuple) else None
             predictions.append(y_hat)
@@ -199,4 +204,4 @@ class Lightning_Model(L.LightningModule):
         """
         if not loss.requires_grad:
             loss.requires_grad=True
-        loss.backward(retain_graph=True)
+        loss.backward()

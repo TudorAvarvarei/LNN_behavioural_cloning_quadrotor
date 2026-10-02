@@ -23,13 +23,18 @@ from typing import Iterable, Optional, Type
 
 import ncps as kncp
 import numpy as np
-import snntorch as snn
+try:
+    import snntorch as snn
+except ImportError:  # Optional: only the legacy SNN baseline needs this package.
+    snn = None
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from ncps.torch import CfC as CFC
 from ncps.torch import LTC
 from ncps.torch.cfc_cell import LeCun
+
+from .time_processing import call_with_timespans
 
 
 class ConvBlock(nn.Module):
@@ -82,16 +87,10 @@ class ConvCfC(nn.Module):
     def forward(self, x, hx=None, timespans=None):
         batch_size = x.size(0)
         seq_len = x.size(1)
-        x = x.view(batch_size * seq_len, *x.shape[2:])
+        x = x.reshape(batch_size * seq_len, *x.shape[2:])
         x = self.conv_block(x)
         x = x.view(batch_size, seq_len, *x.shape[1:])
-        
-        if timespans is not None:
-            timespans = timespans.view(batch_size, seq_len, -1)
-            if timespans.shape[-1] == 1:
-                timespans = timespans.expand(batch_size, seq_len, self.rnn.state_size)
-
-        return self.rnn(x, hx, timespans)
+        return call_with_timespans(self.rnn, x, hx=hx, timespans=timespans)
 
 
 class MLPBlock(nn.Module):
@@ -157,7 +156,7 @@ class MLPCfC(nn.Module):
 
     def forward(self, x, hx=None, timespans=None):
         x = self.mlp_block(x)
-        return self.rnn(x, hx, timespans)
+        return call_with_timespans(self.rnn, x, hx=hx, timespans=timespans)
 
 
 class MultiLayerWiring(kncp.wirings.FullyConnected):
@@ -241,6 +240,8 @@ class SNN(nn.Module):
         learn_threshold=False,
     ):
         super().__init__()
+        if snn is None:
+            raise ImportError("The optional SNN baseline requires the 'snntorch' package.")
 
         self.policy_fc1 = nn.Linear(input_dim, hidden_dim)
         self.policy_lif1 = snn.Leaky(beta=beta, reset_mechanism=reset_type, reset_delay=reset_delay)

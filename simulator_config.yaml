@@ -1,7 +1,7 @@
-model_path: "mlp_epoch=19_val_loss=0.003130.ckpt"  # Saved checkpoint/config stem from training
+model_path: "MODEL.ckpt"  # Replace with a checkpoint in checkpoints/.
 
 dataset:  # Dataset used by the dataset-initialized simulator
-  path_sim: datasets/hover_dataset_test.npz
+  path_sim: datasets/hover_dataset_test_correct_yaw_tau_006.npz
 
 seed: 42  # Random seed for random-start simulations
 sensitivity_analysis: true
@@ -9,7 +9,7 @@ number_simulations: 100  # Number of sampled starts for Simulator_random_start.p
 show_sim: false  # Enable plotting/visualization
 
 simulation:  # Shared closed-loop simulator settings
-  time_simulation: 4.0
+  time_simulation: 8.0
   dt: 0.01
   error: 0.5
   dist_error: 0.25

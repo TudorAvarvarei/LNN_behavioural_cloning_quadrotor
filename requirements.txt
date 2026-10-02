@@ -1,0 +1,26 @@
+# Minimal tested environment (Python 3.12). Install the appropriate PyTorch
+# wheel separately first when a platform-specific CUDA build is required.
+numpy==1.26.4
+scipy==1.14.1
+PyYAML==6.0.2
+matplotlib==3.9.2
+opencv-python==4.10.0.84
+
+torch==2.5.1
+lightning==2.5.0.post0
+pytorch-lightning==2.5.0.post0
+tensorboard==2.18.0
+wandb==0.19.4
+
+ncps==1.0.1
+snntorch==0.9.4
+gym==0.26.2
+gymnasium==0.29.1
+stable-baselines3==2.5.0
+sb3-contrib==2.5.0
+
+# Optional LMI stability analysis imports CVXPY directly.
+cvxpy>=1.5,<2
+sympy==1.13.1
+
+pytest==8.3.5
