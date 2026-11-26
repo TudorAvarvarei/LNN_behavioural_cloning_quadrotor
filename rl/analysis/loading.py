@@ -74,6 +74,20 @@ def find_training_metadata(checkpoint: str | Path) -> dict[str, Any]:
     checkpoint = Path(checkpoint).resolve()
     stem = checkpoint.stem
     base_stem = re.sub(r"_\d+_steps$", "", stem)
+    # A released checkpoint must not depend on a developer's ignored runs/ tree.
+    # Exact sidecars take precedence over run-level metadata and local discovery.
+    sidecars = (
+        checkpoint.with_name(stem + ".metadata.json"),
+        checkpoint.with_name(base_stem + ".metadata.json"),
+        checkpoint.parent / "metadata.json",
+    )
+    for metadata_path in dict.fromkeys(sidecars):
+        if metadata_path.is_file():
+            data = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError(f"Training metadata must be a JSON object: {metadata_path}")
+            data["_metadata_path"] = str(metadata_path)
+            return data
     matches: list[tuple[int, dict[str, Any]]] = []
     for metadata_path in (RL_ROOT / "runs").glob("**/metadata.json"):
         try:

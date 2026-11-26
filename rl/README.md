@@ -1,8 +1,11 @@
 # Reinforcement-learning experiments
 
 This package trains and evaluates direct motor-command policies on the Bebop~2
-figure-eight task. The supported paper baselines are MLP, RNN, CT-RNN, CfC, and
-LTC. Commands below are run from the repository root after installing the root
+figure-eight task. This entry point supports MLP, RNN, CT-RNN, CfC, and LTC.
+The supplied manuscript also reports GRU/LSTM; those quadrotor RL extensions
+are absent here, although the cart-pole and BC implementations are present.
+
+Commands below are run from the repository root after installing the root
 `requirements.txt`.
 
 ## Training
@@ -47,9 +50,10 @@ Change only `--policy-type` for the principal architecture comparison:
 | LTC | `recurrent_ppo_ltc` |
 
 Use `--no-vel` or `--no-ang-vel` to train the partial-observation variants.
-The paper LTC runs use RK4; pass `--integration-method rk4`. Dynamics-randomized
-training uses `--randomize-dynamics --randomization-factor 0.1`. Do not infer
-the settings of a released checkpoint from its filename: the artifact metadata
+The manuscript specifies RK4 for evaluation, whereas this training example uses
+the current Heun default. Confirm the original solver from each run’s metadata.
+Dynamics-randomized training uses `--randomize-dynamics --randomization-factor 0.1`. Do not infer
+the settings of a saved checkpoint from its filename: the artifact metadata
 is authoritative.
 
 A short installation smoke test is:
@@ -58,7 +62,7 @@ A short installation smoke test is:
 python -m rl.drone_ppo_bebop2 \
   --track figure8_gates --policy-type mlp --num-envs 2 \
   --rollout-fragment-length 8 --batch-size 16 --total-timesteps 16 \
-  --checkpoint-freq 16 --max-steps 20 --device cpu
+  --checkpoint-freq 16 --max-steps 20 --device auto
 ```
 
 Checkpoints are written below `rl/checkpoints/`; TensorBoard and temporary run
@@ -68,8 +72,7 @@ published separately only for the selected paper models.
 ## Nominal 100-episode evaluation
 
 Use the generic collector rather than a campaign shell script. This example
-reproduces the full-state evaluation protocol; use the integration method and
-observation flags stored with each released checkpoint:
+uses explicit full-state settings and RK4:
 
 ```bash
 python -m rl.scripts.evaluate_models evaluate \
@@ -84,9 +87,12 @@ python -m rl.scripts.evaluate_models evaluate \
   --motor-tau 0.06 \
   --rotor-yaw-sign 1 \
   --with-vel --with-ang-vel --full-obs \
-  --integration-method heun \
+  --integration-method rk4 \
   --output rl/results/nominal/MODEL
 ```
+
+The default gate opening is 1.5 m, while the manuscript describes 1 m.
+The gate opening is part of the task definition and can be set with `--gate-size`.
 
 The result bundle contains `metadata.json`, `episodes.csv`, `summary.json`,
 `summary.csv`, `steps.npz`, and figures. Full-cycle success means eight
@@ -102,7 +108,7 @@ python -m rl.scripts.evaluate_robustness \
   --checkpoint rl/checkpoints/MODEL.zip --architecture auto \
   --mode dynamics --stress-values 0 0.1 0.2 --episodes 100 --seed 0 \
   --track figure8_gates --dt 0.01 --max-steps 3000 \
-  --integration-method heun --output rl/results/plant_mismatch/MODEL
+  --integration-method rk4 --output rl/results/plant_mismatch/MODEL
 ```
 
 Other paper modes use the same command:
@@ -116,7 +122,7 @@ Velocity impulse:  --mode perturbation --stress-values 0 1
 Rate noise:         --mode rate_noise --stress-values 0 0.1
 ```
 
-Persistent angular-rate bias and recurrent resets are evaluation interventions
+Explicit body-rate bias and recurrent resets are evaluation interventions
 of the nominal collector:
 
 ```bash
@@ -126,6 +132,10 @@ python -m rl.scripts.evaluate_models evaluate \
   --policy-observation-bias 0.1 --policy-observation-indices 9 10 11 \
   --output rl/results/rate_bias/MODEL
 ```
+
+This example targets indices 9–11. The manuscript notes that the older five
+quadrotor RL baselines were biased in gate-relative position, while the added
+GRU/LSTM tests targeted body rates. Those conditions must remain distinct.
 
 Replace the bias option with `--policy-observation-noise-std 0.1` for matched
 noise, or with `--memory-reset-interval K` for a reset experiment. Confirm the
@@ -152,10 +162,21 @@ python -m rl.scripts.evaluate_models evaluate \
   --output rl/results/liquid_frozen/MODEL
 ```
 
-## Publication boundary
+## Outputs
 
-Keep the RL environments, policies, generic Python evaluation scripts, unit
-tests, and this documentation. Exclude local shell campaigns, full checkpoint
-trees, TensorBoard runs, exploratory results, checkpoint-screening manifests,
-and article-handoff builders. Release only the selected checkpoints and their
-metadata in the external artifact archive.
+Checkpoints are stored under `rl/checkpoints/`, and run metadata and logs under
+`rl/runs/`. Evaluation bundles contain episode metrics, recorded arrays and
+settings. Keep the environment settings with the corresponding checkpoint.
+
+## Checkpoint provenance
+
+Place `<checkpoint-stem>.metadata.json` beside a checkpoint ZIP. The loader reads
+that exact sidecar first, then a shared stem sidecar (for `_N_steps` checkpoints),
+then `metadata.json` in the checkpoint directory, then local `rl/runs/` metadata.
+Malformed sidecars fail explicitly. Save the full resolved training arguments
+including `policy_type`, `seed`, observation flags, `dt`, `motor_tau`, solver,
+gate size, recurrent critic settings and normalization. Without complete
+metadata, unspecified values fall back to today's defaults.
+
+Pass `--architecture` explicitly when no authoritative sidecar exists. See
+[the checkpoint notes](checkpoints/README.md).

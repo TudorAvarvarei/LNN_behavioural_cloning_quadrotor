@@ -26,10 +26,10 @@ transfer:
 dataset:  # Dataset labels and preprocessing flags
   input_labels: [dx, dy, dz, vx, vy, vz, phi, theta, psi, p, q, r, Mx_ext, My_ext, Mz_ext, omega, dt]
   output_labels: [u]
-  train_path: datasets/hover_dataset_train_correct_yaw_tau_006.npz
-  val_path: datasets/hover_dataset_val_correct_yaw_tau_006.npz
-  test_path: datasets/hover_dataset_test_correct_yaw_tau_006.npz
-  normalization_dataset_path: datasets/hover_dataset_correct_yaw_tau_006.npz
+  train_path: ./../autonomous_landing_tudor_2/Simulation/datasets/hover_dataset_train.npz
+  val_path: ./../autonomous_landing_tudor_2/Simulation/datasets/hover_dataset_val.npz
+  test_path: ./../autonomous_landing_tudor_2/Simulation/datasets/hover_dataset_test.npz
+  normalization_dataset_path: ./../autonomous_landing_tudor_2/Simulation/datasets/hover_dataset.npz
   bebop_model: 'bebop2'  # Select 'bebop1' for the original limits or 'bebop2' to derive limits from the chosen dataset
   # Min/max bounds are derived from train_path and reused for validation/test/simulation.
   # Set normalization_dataset_path only if the reference normalization dataset differs.
@@ -49,7 +49,7 @@ train_ablation:  # Training-time feature removal; persisted into saved configs/c
 
 mlp_block:  # Used when frontend: mlp
   # Four linear layers; parameter-matched to the base convolutional frontend.
-  no_layers: [128, 256, 488, 256]
+  no_layers: [128, 256, 384, 256]
 
 conv_block:  # Used when frontend: conv
   output_dim: 256
@@ -81,6 +81,7 @@ model:  # Core controller definition
   activation: lecun_tanh
   mixed_memory: false
   scale_factor: 1.0
+  dynamics_version: v2
   hidden_layers: [120, 120, 120]  # Used only when model.type == mlp
 
 checkpoint_name: null  # Optional manual checkpoint stem override

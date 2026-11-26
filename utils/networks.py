@@ -10,14 +10,13 @@ Purpose:
 
 from __future__ import annotations
 
+import math
 import torch
 import torch.nn as nn
 
 class SimpleRNN(nn.Module):
     """
     Wrapper around PyTorch's nn.RNN for discrete-time sequence modeling.
-
-    !!! Can be run only with batch_size = 1 for the moment !!! TODO:
 
     Performs stepwise unrolling and outputs full sequence.
     """
@@ -45,12 +44,12 @@ class SimpleRNN(nn.Module):
 
         Args:
             x: input [batch, seq_length, input_dim]
-            hx: optional initial hidden state [batch, 1, hidden_dim]
+            hx: optional initial hidden state [1, batch, hidden_dim]
             timespans: unused placeholder for API consistency
 
         Returns:
             readout: the whole output [batch, seq_length, output_dim]
-            hx: final hidden state [batch, 1, hidden_dim]
+            hx: final hidden state [1, batch, hidden_dim]
         """
         batch_size, seq_len, _ = x.size()
         outputs = []
@@ -69,11 +68,11 @@ class SimpleRNN(nn.Module):
 
 
 class RecurrentLayer(torch.nn.Module):
-    """Leaky state: tau * dv/dt = -v + W_h sigmoid(v) + W_x u."""
+    """Paper Eq. (1): tau * dh/dt = -h + tanh(W_x x + W_h h + b)."""
 
     def __init__(self, input_dim, hidden_size, time_constant=0.1, default_dt=0.01):
         super().__init__()
-        if time_constant <= 0 or default_dt <= 0:
+        if not all(math.isfinite(value) and value > 0 for value in (time_constant, default_dt)):
             raise ValueError("CTRNN time_constant and default_dt must be positive seconds.")
         self.time_constant = float(time_constant)
         self.default_dt = float(default_dt)
@@ -82,15 +81,25 @@ class RecurrentLayer(torch.nn.Module):
         self.activation = torch.sigmoid
         self.hidden_size = hidden_size
         self.input_layer = torch.nn.Linear(input_dim, hidden_size)
-        self.hidden_layer = torch.nn.Linear(hidden_size, hidden_size)
+        self.hidden_layer = torch.nn.Linear(hidden_size, hidden_size, bias=False)
 
-    def recurrence(self, v_t, u_t, dt):
+    def recurrence_Euler(self, v_t, u_t, dt):
         # Exponential Euler integrates the leak exactly while holding the
         # input and recurrent drive fixed for this step.
         alpha = -torch.expm1(-dt / self.time_constant)
         drive = self.input_layer(u_t) + self.hidden_layer(self.activation(v_t))
         v_t = v_t + alpha * (drive - v_t)
         return self.activation(v_t), v_t
+
+    # Normalize the expression as in the RL problem. It includes same activation,
+    # same alpha and same drive point
+    def recurrence(self, v_t, u_t, dt):
+        # Explicit Euler for the tanh state equation, matching the local model.
+        self.activation = torch.tanh
+        alpha = dt / self.time_constant
+        drive = self.activation(self.input_layer(u_t) + self.hidden_layer(v_t))
+        v_t = v_t + alpha * (drive - v_t)
+        return v_t, v_t
 
     def forward(self, inputs, state=None, timespans=None):
         """Process (T, B, F); return firing rates and final voltage (B, H)."""

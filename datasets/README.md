@@ -1,11 +1,14 @@
 # Behavioral-cloning datasets
 
-Dataset binaries are intentionally not stored in Git. Download the versioned
-paper artifact and place the four `.npz` files listed in the root README here.
-The training, validation, and test splits contain 90,000, 9,000, and 1,000
-complete 199-step trajectories, respectively. Keep the accompanying checksum
-manifest so that dataset identity can be verified before training.
+The quadrotor BC pipeline reads trajectory arrays from `.npz` files. Dataset
+paths are configured in `train_config.yaml` and saved with each trained model.
+The optimal-control dataset generator is maintained separately.
 
-The optimal-control dataset generator is not part of this controller repository;
-retraining therefore requires the released dataset artifact rather than only the
-Git checkout.
+Each trajectory contains position, velocity, attitude, body rates, rotor speeds,
+constant external moments and normalized motor-command targets. The loader
+appends the trajectory's elapsed-time channel when enabled. Composite labels
+`omega` and `u` each expand to four motor channels.
+
+Normalization bounds are derived from the configured normalization dataset and
+reused for training and evaluation. Preserve that reference when using an
+existing checkpoint. Dataset binaries are ignored by Git.

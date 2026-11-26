@@ -1,0 +1,17 @@
+units: 24
+motor_units: 4
+feat_dim: 32
+cell_type: lstm
+name: bc_full_direct_lstm
+paradigm: bc
+obs_type: full
+frontend: none
+env: {}
+bc:
+  steps: 4000
+  batch: 64
+  window: 48
+  burn_in: 8
+  lr: 0.0003
+  dataset: results/expert_data/full_train.npz
+  val_dataset: results/expert_data/full_val.npz

@@ -173,7 +173,7 @@ def analyze_closed_loop_stability(
     those extra Markov variables are not yet serialized by the environment.
     """
 
-    from ...utils.quadrotor_sim import world_to_body_state
+    from ..utils.quadrotor_sim import world_to_body_state
 
     result_dir = Path(result_dir)
     metadata = read_json(result_dir / "metadata.json")

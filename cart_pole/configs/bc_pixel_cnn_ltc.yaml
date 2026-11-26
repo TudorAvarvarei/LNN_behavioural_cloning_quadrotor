@@ -1,0 +1,19 @@
+units: 24
+motor_units: 4
+feat_dim: 32
+cell_type: ltc
+wiring_type: ncp
+name: bc_pixel_cnn_ltc
+paradigm: bc
+obs_type: pixel
+frontend: cnn4
+env:
+  n_frames: 2
+bc:
+  steps: 5000
+  batch: 256
+  window: 32
+  burn_in: 8
+  lr: 0.0003
+  dataset: results/expert_data/pixel_train.npz
+  val_dataset: results/expert_data/pixel_val.npz

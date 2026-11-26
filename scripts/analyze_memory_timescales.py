@@ -27,8 +27,8 @@ for root in (str(WORKSPACE_ROOT), str(PROJECT_ROOT)):
 
 from analysis.models import load_model_bundle
 from analysis.stability import recurrent_state_jacobian as bc_hidden_jacobian
-from LNN_behavioural_cloning_quadrotor.rl.analysis.loading import load_model_and_env
-from LNN_behavioural_cloning_quadrotor.rl.analysis.stability import recurrent_hidden_jacobian as rl_hidden_jacobian
+from rl.analysis.loading import load_model_and_env
+from rl.analysis.stability import recurrent_hidden_jacobian as rl_hidden_jacobian
 
 
 def choose_samples(episode_ids: np.ndarray, max_episodes: int, samples_per_episode: int) -> list[tuple[int, float]]:

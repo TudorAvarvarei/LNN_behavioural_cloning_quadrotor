@@ -1,0 +1,20 @@
+units: 24
+motor_units: 4
+feat_dim: 32
+cell_type: ctrnn
+name: bc_partial_direct_ctrnn
+paradigm: bc
+obs_type: partial
+frontend: none
+env:
+  noise_std: 0.02
+bc:
+  steps: 4000
+  batch: 64
+  window: 48
+  burn_in: 8
+  lr: 0.0003
+  dataset: results/expert_data/partial_train.npz
+  val_dataset: results/expert_data/partial_val.npz
+tau_init: 1.0
+min_tau: 0.05

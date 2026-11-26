@@ -33,7 +33,7 @@ def install_terminal_state_capture(env) -> None:
 def true_state_snapshot(env, terminal: bool = False) -> tuple[np.ndarray, int]:
     """Return 19-state world-coordinate state and the active target index."""
 
-    from ...utils.quadrotor_sim import body_to_world_state
+    from ..utils.quadrotor_sim import body_to_world_state
 
     source = env.analysis_terminal_capture if terminal else None
     if hasattr(env, "sim_states"):
@@ -63,7 +63,7 @@ def command_coordinates(env, policy_action: np.ndarray) -> tuple[np.ndarray, np.
         rpm = parameters.omega_min + command * (parameters.omega_max - parameters.omega_min)
         return command, rpm
     command = np.clip(action[0], 0.0, 1.0)
-    from ...utils.dynamics_models import quadrotor_sim_matlab
+    from ..utils.dynamics_models import quadrotor_sim_matlab
 
     info = quadrotor_sim_matlab.INFO
     rpm = info.omega_min + command * (info.omega_max - info.omega_min)
@@ -80,7 +80,7 @@ def apply_initial_condition_scale(
 ) -> None:
     """Scale the already-sampled nominal reset dispersion in physical coordinates."""
 
-    from ...utils.quadrotor_sim import body_to_world_state, world_to_body_state
+    from ..utils.quadrotor_sim import body_to_world_state, world_to_body_state
 
     scales = (position, velocity, attitude, angular_rate)
     if any(value < 0.0 for value in scales):
@@ -116,7 +116,7 @@ def apply_initial_condition_scale(
 def apply_state_perturbation(env, perturbation: Mapping[str, object]) -> None:
     """Apply an instantaneous physical-state perturbation without changing dynamics."""
 
-    from ...utils.quadrotor_sim import body_to_world_state, world_to_body_state
+    from ..utils.quadrotor_sim import body_to_world_state, world_to_body_state
 
     body = env.sim_states[0] if hasattr(env, "sim_states") else env.states[0]
     state = body_to_world_state(body.astype(np.float64))

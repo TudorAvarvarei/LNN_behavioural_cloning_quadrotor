@@ -11,29 +11,28 @@ The central collector writes `metadata.json`, `episodes.csv`, `summary.json`,
 Mx,My,Mz,motor1..motor4]`. Policy actions, normalized Bebop motor commands,
 commanded rotor speeds, and actual motor states are separate arrays.
 
-Run commands from the directory containing the
-`LNN_behavioural_cloning_quadrotor` package. Representative commands are:
+Run commands from the repository root. Representative commands are:
 
 ```bash
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models evaluate \
+python -m rl.scripts.evaluate_models evaluate \
   --checkpoint CHECKPOINT.zip --architecture auto --episodes 20 --seed 0 \
   --output rl/results/nominal
 
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models aggregate \
+python -m rl.scripts.evaluate_models aggregate \
   rl/results/seed0 rl/results/seed1 rl/results/seed2 \
   --output rl/results/across_seeds.json
 
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models benchmark \
+python -m rl.scripts.evaluate_models benchmark \
   --checkpoint CHECKPOINT.zip --output rl/results/latency --warmup 100 --iterations 2000
 
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_learning_curve \
+python -m rl.scripts.evaluate_learning_curve \
   --discover-from CHECKPOINT_6400000_steps.zip --episodes 5 --output rl/results/learning
 
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_robustness \
+python -m rl.scripts.evaluate_robustness \
   --checkpoint CHECKPOINT.zip --mode initial_condition --stress-values 1 1.5 2 3 \
   --episodes 20 --output rl/results/initial_conditions
 
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_robustness \
+python -m rl.scripts.evaluate_robustness \
   --checkpoint CHECKPOINT.zip --mode rate_noise --stress-values 0 .05 .1 .2 \
   --episodes 20 --output rl/results/rate_noise
 ```
@@ -42,12 +41,12 @@ Record recurrent data explicitly (it is off by default), then run probes and
 event analysis from the saved result:
 
 ```bash
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_models evaluate \
+python -m rl.scripts.evaluate_models evaluate \
   --checkpoint CHECKPOINT.zip --episodes 20 --record-recurrent --record-internals \
   --output rl/results/recurrent
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent probe \
+python -m rl.scripts.analyze_recurrent probe \
   --result rl/results/recurrent --alpha 1
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent summary \
+python -m rl.scripts.analyze_recurrent summary \
   --result rl/results/recurrent --event gate_crossing --pre .5 --post 1
 ```
 
@@ -55,22 +54,22 @@ Dropout, perturbation/recovery, saliency, and stability are intentionally
 separate from headline evaluation:
 
 ```bash
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_robustness \
+python -m rl.scripts.evaluate_robustness \
   --checkpoint CHECKPOINT.zip --mode dropout_velocity --stress-values .1 .2 .5 \
   --dropout-onset 1 --episodes 10 --record-recurrent --output rl/results/dropout
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.evaluate_robustness \
+python -m rl.scripts.evaluate_robustness \
   --checkpoint CHECKPOINT.zip --mode perturbation --stress-values 0 .5 1 \
   --perturbation-kind velocity --perturbation-vector 1 0 0 \
   --perturbation-onset 1 --episodes 10 --output rl/results/perturbation
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_recurrent recovery \
+python -m rl.scripts.analyze_recurrent recovery \
   --result rl/results/perturbation/stress_002_1
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_sensitivity instantaneous \
+python -m rl.scripts.analyze_sensitivity instantaneous \
   --result rl/results/recurrent --samples 64 --virtual-controls
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_sensitivity history \
+python -m rl.scripts.analyze_sensitivity history \
   --result rl/results/recurrent --history 50 --samples 16
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_stability recurrent \
+python -m rl.scripts.analyze_stability recurrent \
   --result rl/results/recurrent --sample-index 100
-python -m LNN_behavioural_cloning_quadrotor.rl.scripts.analyze_stability closed-loop \
+python -m rl.scripts.analyze_stability closed-loop \
   --result rl/results/recurrent --sample-index 100 --epsilon 1e-4 1e-5 1e-6
 ```
 
@@ -90,3 +89,7 @@ Important boundaries:
 - Stability outputs are sampled local diagnostics only. Gate switches and
   terminal surfaces are rejected; history/AB2 configurations are rejected when
   their complete Markov state was not saved.
+
+Saved checkpoints can carry `<checkpoint-stem>.metadata.json` beside the ZIP.
+This metadata takes precedence over local `rl/runs/` discovery. See the
+[checkpoint documentation](../checkpoints/README.md) for the associated settings.

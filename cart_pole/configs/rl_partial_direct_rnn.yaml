@@ -1,0 +1,17 @@
+units: 24
+motor_units: 4
+feat_dim: 32
+cell_type: rnn
+name: rl_partial_direct_rnn
+paradigm: rl
+obs_type: partial
+frontend: none
+env:
+  noise_std: 0.02
+ppo:
+  total_steps: 300000
+  n_envs: 16
+  rollout_len: 128
+  chunk_len: 16
+  lr: 0.001
+  epochs: 10

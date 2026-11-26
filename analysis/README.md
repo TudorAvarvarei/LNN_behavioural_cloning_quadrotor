@@ -1,7 +1,7 @@
 # Evaluation and recurrent-state analysis
 
 The `analysis` packages operate on saved BC or RL rollout bundles. They do not
-change rewards, dynamics, policy equations, or training defaults. A reproducible
+change rewards, dynamics, policy equations, or training defaults. A result
 bundle records its checkpoint, environment, integration settings, evaluation
 seed, per-episode metrics, and step arrays in `metadata.json`, `summary.json`,
 `episodes.csv`, and `steps.npz`.
@@ -15,7 +15,8 @@ BC:
 ```bash
 python scripts/evaluate_bc.py \
   --checkpoint checkpoints/MODEL.ckpt --config configs/MODEL.yaml \
-  --mode closed-loop --episodes 100 --duration 8 --dwell-time 0 \
+  --label MODEL --mode closed-loop --episodes 100 --duration 8 --dwell-time 0 \
+  --integration-method rk4 --integration-dt 0.0025 \
   --record-hidden --record-internal \
   --output-dir results/bc_recurrent
 ```
@@ -100,6 +101,9 @@ python -m rl.scripts.evaluate_models evaluate \
   --output rl/results/liquid_frozen/MODEL
 ```
 
+This option freezes a liquid quantity, while hidden state continues to update.
+The manuscript also describes hidden-state freezing; these are distinct interventions
+and answer different questions about controller memory and adaptation.
 For CfC this freezes the interpolation gate. For LTC it freezes the effective
 `cm / total_conductance` quantity while the synaptic numerator remains dynamic.
 
@@ -129,10 +133,57 @@ its stationarity and event-boundary checks.
 
 - Full-cycle RL success requires eight reported gate crossings.
 - BC success uses the configured hover criteria and dwell time; `dwell-time=0`
-  gives the first-entry criterion used in the paper.
+  gives a first-entry criterion. The manuscript describes final-state success;
+  this is a different success definition.
 - Bias and noise are applied in policy-observation coordinates after any
   environment normalization.
 - Hidden-state norms and drift are comparable across conditions within one
   architecture, but not directly across differently parameterized state spaces.
 - Success-conditioned quantities must be reported with success rate; retain
   failed trajectories for all-episode/censored comparisons.
+
+Cart-pole mechanism analysis is documented in [its README](../cart_pole/README.md).
+
+
+## Metric definitions and conceptual correspondence
+
+| Quantity in the paper | Existing calculation | Assessment |
+| --- | --- | --- |
+| Motor-command MSE | `open_loop.open_loop_metrics`: mean squared prediction error over motor commands | Matches the MSE definition; clipped-action error is reported separately |
+| Command smoothness | `metrics.rms_action_delta` and RL `action_metrics`: square root of the mean squared vector norm of consecutive command differences | Matches the stated formula; no division by the controller period |
+| Quadrotor RL return | `rl/analysis/metrics.py`: sum of rewards in the episode | Matches episodic return |
+| Quadrotor full-cycle success | `full_cycle_success`: at least eight reported gate passages | Matches the figure-eight success definition; use this field for gate tasks |
+| BC hover tolerances | Position and velocity norms below 0.25 and roll/pitch norm below 0.3; yaw excluded | Thresholds match; the collector uses first entry/dwell rather than requiring the final state to qualify |
+| BC command effort | `mec_action_sum_dt`: sum of applied motor-command fractions weighted by their held durations | Implements the command-integral proxy; the generic aggregate includes failed episodes, while the paper specifies successful episodes |
+| LTC effective time constant | Capacitance divided by leak plus sensory and recurrent conductance | Matches the membrane-time-constant expression, evaluated at the incoming hidden state |
+| CfC interpolation gate | `sigmoid(a(x,h) * dt + b(x,h))` | Matches the gate equation; the default CfC gate is dimensionless, not itself a time constant |
+| Success uncertainty | Wilson interval on episode successes | Matches the interval used for reset experiments |
+| Local stability | Eigenvalues of a local discrete closed-loop Jacobian | Spectral radius below one establishes local linear stability at the evaluated equilibrium |
+
+For smoothness, compare the same action coordinates: the RL collector saves
+policy actions and applied motor-command fractions as separate arrays.
+`motor_command_01_delta_rms` is the smoothness of applied normalized commands.
+
+The standalone BC simulators use different collection windows from the generic
+collector. `Simulator_random_start.py` stops at first target entry but averages
+its effort list over all runs. `Simulator_start_dataset.py` adds energy results
+only for trajectories that reach the target and integrates up to target entry.
+Thus a successful-only command-integral calculation already exists; the result
+selected for reporting determines the success filter and integration window.
+The supplied paper refers to MEC from an earlier work without giving its full
+formula, so dimensional energy in joules is not established by this command
+integral alone.
+
+`--freeze-liquid-from-result` fixes a gate or an effective time constant while
+hidden state continues to evolve. This differs from holding hidden state
+constant. The quadrotor LTC intervention changes total conductance while keeping
+the current numerator dynamic, so it changes both relaxation time and the
+instantaneous equilibrium drive. The cart-pole LTC helper instead preserves the
+drive while fixing relaxation time; these interventions are not equivalent.
+
+Cart-pole `eval/rollout.py` reports mean and population SD across evaluation
+episodes for one controller. `scripts/make_figures.py` groups the per-controller
+means by configuration and computes sample SD across training seeds. This keeps
+episode variability distinct from the between-seed variability in the paper.
+The reliability sweep's expected-best calculation is not present in the retained
+scripts; the existing training and rollout code does not compute that statistic.

@@ -1,0 +1,6 @@
+# Portable validation environment; the original GPU snapshot is requirements.txt.
+-r ../requirements.txt
+pandas==2.2.2
+filelock==3.16.1
+pillow==11.0.0
+networkx==3.4.2

@@ -31,6 +31,8 @@ venv/
 /logs/
 /organized_plots/
 wandb/
+/Gustavo/
+# Keep validation code visible even when it lives in a tests directory.
 
 # Local orchestration and machine-specific experiment launchers
 *.sh
@@ -41,8 +43,8 @@ wandb/
 /legacy_ppo/
 /rl/requirements.txt
 
-# Keep only the minimal BC command-line interface needed to reproduce the
-# reported evaluations and internal analyses. All campaign compilers, plotting
+# Keep the BC command-line interfaces for evaluations and internal analyses.
+# Campaign compilers, plotting
 # wrappers, duplicate RL entry points, and local rescoring helpers stay local.
 /scripts/*.py
 !/scripts/__init__.py
@@ -59,3 +61,19 @@ wandb/
 /rl/scripts/build_article_handoff.py
 /rl/scripts/select_best_ltc_checkpoints.py
 /rl/selected_learning_checkpoints.txt
+
+cart_pole/.claude
+cart_pole/inverted_pendulum_article_handoff/
+cart_pole/analysis/stability/*.json
+cart_pole/analysis/stability/*.npz
+cart_pole/report/
+
+# Generated cart-pole artifacts (source, configurations and tests stay visible).
+/cart_pole/results/
+/cart_pole/datasets/
+/cart_pole/data/
+/cart_pole/.dataset_cache/
+/cart_pole/.pytest_cache/
+
+# Optional BC template; resolved per-run configurations are generated outputs.
+!/configs/publication_bc.yaml

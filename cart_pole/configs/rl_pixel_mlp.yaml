@@ -1,0 +1,18 @@
+units: 24
+motor_units: 4
+feat_dim: 32
+cell_type: cfc
+wiring_type: ncp
+name: rl_pixel_mlp
+paradigm: rl
+obs_type: pixel
+frontend: mlp
+env:
+  n_frames: 2
+ppo:
+  total_steps: 1500000
+  n_envs: 16
+  rollout_len: 128
+  chunk_len: 16
+  lr: 0.0003
+  epochs: 10
